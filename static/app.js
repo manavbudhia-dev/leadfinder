@@ -6,8 +6,10 @@ const STATUS_LABEL = {
   not_found: "❌ Not found",
 };
 const STATUS_COLORS = { valid: "#22c55e", risky: "#f59e0b", not_found: "#ef4444" };
-const KEY_ENVS = ["REOON_API_KEY", "HUNTER_API_KEY", "PROSPEO_API_KEY", "APOLLO_API_KEY"];
-const PROVIDERS = ["hunter", "prospeo", "apollo"];
+const KEY_ENVS = ["LEADOCEAN_API_KEY", "REOON_API_KEY", "HUNTER_API_KEY", "PROSPEO_API_KEY", "APOLLO_API_KEY"];
+const PROVIDERS = ["leadocean", "apollo", "prospeo", "hunter"];
+const PNAME = { leadocean: "LeadOcean", apollo: "Apollo", prospeo: "Prospeo", hunter: "Hunter", pattern: "Pattern" };
+const pname = (p) => PNAME[p] || cap(p);
 
 let csvFile = null;
 let currentJobId = null;
@@ -98,9 +100,21 @@ async function loadSettings() {
     input.value = "";
     input.placeholder = s.keys[env] ? "•••••• saved. Type to replace." : "Not set";
   });
-  PROVIDERS.forEach((p) => { $("lim-" + p).value = s.limits[p]; });
+  PROVIDERS.forEach((p) => { if ($("lim-" + p)) $("lim-" + p).value = s.limits[p]; });
   paintSettings(s);
   $("flag-pattern").checked = s.flags.pattern_guess;
+  $("flag-pattern-first").checked = s.flags.pattern_first;
+  $("flag-lo-reverify").checked = s.flags.leadocean_reverify;
+  $("provider-order").value = (s.provider_order || []).join(",");
+  $("rs-key").value = "";
+  $("rs-key").placeholder = s.notify.key_set ? "•••••• saved. Type to replace." : "re_...";
+  $("rs-from").value = s.notify.from || "";
+  $("rs-to").value = s.notify.to || "";
+  document.querySelectorAll(".rs-ev").forEach((cb) => { cb.checked = s.notify.events.includes(cb.value); });
+  const L = s.login || {}, ways = [L.google && "Google", L.email && "email code", L.password && "password"].filter(Boolean);
+  $("login-status").textContent = ways.length
+    ? `Sign-in: ${ways.join(", ")}. Allowed: ${(L.allowed || []).join(", ") || "nobody yet — set ALLOWED_EMAILS"}. (Server settings: GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, ALLOWED_EMAILS.)`
+    : "Sign-in is off. Set GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and ALLOWED_EMAILS on the server (email codes also work once Resend is set).";
   $("flag-push").checked = s.flags.push_valid;
   $("webhook-url").value = "";
   $("webhook-url").placeholder = s.webhook_set ? "•••••• saved" : "https://hooks.zapier.com/...";
@@ -114,11 +128,16 @@ $("save-settings").addEventListener("click", async () => {
     if (v || $("key-" + env).placeholder === "Not set") keys[env] = v;
   });
   const limits = {};
-  PROVIDERS.forEach((p) => { limits[p] = $("lim-" + p).value; });
+  PROVIDERS.forEach((p) => { if ($("lim-" + p)) limits[p] = $("lim-" + p).value; });
   const payload = {
     keys, limits,
-    flags: { pattern_guess: $("flag-pattern").checked, push_valid: $("flag-push").checked },
+    provider_order: $("provider-order").value.trim() || PROVIDERS.join(","),
+    flags: { pattern_guess: $("flag-pattern").checked, push_valid: $("flag-push").checked,
+             pattern_first: $("flag-pattern-first").checked, leadocean_reverify: $("flag-lo-reverify").checked },
+    notify: { from: $("rs-from").value.trim(), to: $("rs-to").value.trim(),
+              events: [...document.querySelectorAll(".rs-ev")].filter((c) => c.checked).map((c) => c.value) },
   };
+  if ($("rs-key").value.trim()) payload.notify.api_key = $("rs-key").value.trim();
   if ($("webhook-url").value.trim() || $("webhook-url").placeholder === "https://hooks.zapier.com/...") {
     payload.webhook_url = $("webhook-url").value.trim();
   }
@@ -164,12 +183,14 @@ async function loadAlerts() {
     const box = $("quota-alerts");
     box.innerHTML = "";
     quota.forEach((q) => {
-      if (!q.exhausted && !q.low) return;
+      if (!q.configured || (!q.exhausted && !q.low)) return;
       const div = document.createElement("div");
       div.className = "alert " + (q.exhausted ? "err" : "warn");
-      div.textContent = q.exhausted
-        ? `${cap(q.provider)} credits are used up (${q.used}/${q.monthly_limit}). Resets ${q.resets_on}.`
-        : `${cap(q.provider)} credits are running low: ${q.remaining} left (${q.used}/${q.monthly_limit}).`;
+      div.textContent = q.paused_until
+        ? `${pname(q.provider)} is paused until ${new Date(q.paused_until).toLocaleString()} (${q.paused_reason || "limit reached"}). Using the next source meanwhile.`
+        : q.exhausted
+        ? `${pname(q.provider)} credits are used up (${q.used}/${q.monthly_limit}). Resets ${q.resets_on}. Using the next source meanwhile.`
+        : `${pname(q.provider)} credits are running low: ${q.remaining} left (${q.used}/${q.monthly_limit}).`;
       box.appendChild(div);
     });
   } catch (e) { /* alerts are best-effort */ }
@@ -463,7 +484,7 @@ async function loadJobsList() {
 
 // ---------- dashboard ----------
 const esc = (v) => String(v == null ? "" : v).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
-const PVH = (p) => p === "hunter" ? '<span class="pv hu"><svg viewBox="0 0 24 24"><use href="#i-hu"/></svg></span>'
+const PVH = (p) => p === "leadocean" ? '<span class="pv lo">O</span>' : p === "hunter" ? '<span class="pv hu"><svg viewBox="0 0 24 24"><use href="#i-hu"/></svg></span>'
   : p === "apollo" ? '<span class="pv ap"><svg viewBox="0 0 24 24"><use href="#i-ap"/></svg></span>'
   : p === "prospeo" ? '<span class="pv pr">P</span>' : "";
 const cap = (p) => p.charAt(0).toUpperCase() + p.slice(1);
@@ -479,10 +500,10 @@ const rangeDays = () => { const n = +$("rng").value || 30, out = []; for (let i 
 let dashCache = null;
 
 function drawQuota(rows) {
-  const max = niceMax(Math.max(1, ...rows.map((q) => q.monthly_limit))), H = 136, bw = 90;
+  const max = niceMax(Math.max(1, ...rows.map((q) => q.monthly_limit))), H = 136, step = 340 / Math.max(1, rows.length), bw = Math.min(90, step * 0.75);
   $("chart-quota").innerHTML = `<svg viewBox="0 0 520 190">${grid(400, H, max, 40)}${rows.map((q, i) => {
-    const x = 64 + i * 112, th = q.monthly_limit / max * H, uh = Math.min(q.used, q.monthly_limit) / max * H;
-    return `<rect x="${x}" y="${10 + H - th}" width="${bw}" height="${th}" fill="#2a2f78"/><rect x="${x}" y="${10 + H - uh}" width="${bw}" height="${uh}" fill="#7c5cff"/><text x="${x + 20}" y="178" fill="#cfd5f5" font-size="12">${cap(q.provider)}</text>`; }).join("")}
+    const x = 56 + i * step, th = q.monthly_limit / max * H, uh = Math.min(q.used, q.monthly_limit) / max * H;
+    return `<rect x="${x}" y="${10 + H - th}" width="${bw}" height="${th}" fill="#2a2f78"/><rect x="${x}" y="${10 + H - uh}" width="${bw}" height="${uh}" fill="#7c5cff"/><text x="${x + bw / 2}" y="178" fill="#cfd5f5" font-size="12" text-anchor="middle">${pname(q.provider)}</text>`; }).join("")}
     <g font-size="12" fill="#cfd5f5"><rect x="420" y="40" width="11" height="11" fill="#2a2f78"/><text x="438" y="50">Remaining</text><rect x="420" y="62" width="11" height="11" fill="#7c5cff"/><text x="438" y="72">Used</text></g></svg>`;
 }
 function drawStatus(stats) {
@@ -504,8 +525,8 @@ function renderQuotaTable(quota) {
   const rows = quota.filter((q) => PROVIDERS.includes(q.provider));
   $("quota-table").innerHTML = `<div class="tw"><table><tr><th>Provider</th><th>Used</th><th>Monthly Limit</th><th>Remaining</th><th>Usage %</th><th>Resets On</th><th>Status</th></tr>${rows.map((q) => {
     const pct = q.monthly_limit ? Math.round(q.used / q.monthly_limit * 100) : 0, col = q.exhausted ? "#ef4444" : q.low ? "#f59e0b" : "#22c55e";
-    const st = q.exhausted ? ["fl", "Exhausted"] : q.low ? ["p", "Low"] : ["a", "Active"];
-    return `<tr><td><div class="nmc">${PVH(q.provider)}${cap(q.provider)}</div></td><td>${q.used}</td><td>${q.monthly_limit}</td><td>${q.remaining}</td><td><div style="display:flex;gap:12px;align-items:center"><b>${pct}%</b><div class="bar" style="width:160px;margin:0"><i style="width:${Math.min(100, pct)}%;background:${col}"></i></div></div></td><td>${esc(q.resets_on)}</td><td><span class="st ${st[0]}">● ${st[1]}</span></td></tr>`; }).join("")}</table></div>`;
+    const st = !q.configured ? ["p", "No key"] : q.paused_until ? ["fl", "Paused"] : q.exhausted ? ["fl", "Exhausted"] : q.low ? ["p", "Low"] : ["a", "Active"];
+    return `<tr><td><div class="nmc">${PVH(q.provider)}${pname(q.provider)}</div></td><td>${q.used}</td><td>${q.monthly_limit}</td><td>${q.remaining}</td><td><div style="display:flex;gap:12px;align-items:center"><b>${pct}%</b><div class="bar" style="width:160px;margin:0"><i style="width:${Math.min(100, pct)}%;background:${col}"></i></div></div></td><td>${esc(q.paused_until ? new Date(q.paused_until).toLocaleString() : q.resets_on)}</td><td><span class="st ${st[0]}">● ${st[1]}</span></td></tr>`; }).join("")}</table></div>`;
 }
 function drawDashboard() {
   if (!dashCache) return;
@@ -767,7 +788,7 @@ loadSettings().catch((e) => setMsg($("settings-msg"), e.message, "err"));
 loadAlerts();
 
 // ---------- new design helpers ----------
-const LIM_COLORS = { hunter: "#2f6bff", prospeo: "#a855f7", apollo: "#22c55e" };
+const LIM_COLORS = { leadocean: "#14b8a6", hunter: "#2f6bff", prospeo: "#a855f7", apollo: "#22c55e" };
 function paintQuota(quota) {
   let days = null;
   quota.forEach((q) => {
@@ -782,9 +803,10 @@ function paintSettings(s) {
   PROVIDERS.forEach((p) => {
     const on = !!s.keys[p.toUpperCase() + "_API_KEY"];
     if (on) active++;
-    $("rk-" + p).innerHTML = `<i class="dt${on ? "" : " off"}"></i>${on ? "Configured" : "Not set"}`;
-    $("cs-" + p).innerHTML = `<i class="dt${on ? "" : " off"}"></i>${on ? "Connected" : "Not set"}`;
-    $("rl-" + p).textContent = `${s.limits[p]} / month`;
+    const set = (id, html) => { const el = $(id); if (el) el.innerHTML = html; };
+    set("rk-" + p, `<i class="dt${on ? "" : " off"}"></i>${on ? "Configured" : "Not set"}`);
+    set("cs-" + p, `<i class="dt${on ? "" : " off"}"></i>${on ? "Connected" : "Not set"}`);
+    if ($("rl-" + p)) $("rl-" + p).textContent = `${s.limits[p]} / month`;
   });
   PROVIDERS.forEach((p) => { const on = !!s.keys[p.toUpperCase() + "_API_KEY"]; document.querySelectorAll(`[data-sp="${p}"]`).forEach((e) => e.classList.toggle("off", !on)); });
   $("a-toggle").classList.toggle("off", !s.flags.push_valid);
@@ -797,7 +819,7 @@ function paintSettings(s) {
 function paintStats(quota, stats) {
   const sc = stats.status_counts || {}, pc = stats.pipeline_counts || {};
   const total = Object.values(sc).reduce((a, b) => a + b, 0), valid = sc.valid || 0;
-  const rows = quota.filter((q) => PROVIDERS.includes(q.provider));
+  const rows = quota.filter((q) => PROVIDERS.includes(q.provider) && q.configured);
   const used = rows.reduce((a, q) => a + q.used, 0), lim = rows.reduce((a, q) => a + q.monthly_limit, 0);
   $("st-total").textContent = total; $("st-valid").textContent = valid;
   $("st-rate").textContent = `${total ? Math.round((valid / total) * 100) : 0}% success rate`;
@@ -835,7 +857,7 @@ async function loadRecent() {
   try {
     recentRows = (await api("/api/history?q=" + encodeURIComponent($("rl-q").value.trim()))).filter((r) => r.email || r.status);
     const cur = $("rl-src").value, srcs = [...new Set(recentRows.map((r) => r.source).filter(Boolean))];
-    $("rl-src").innerHTML = '<option value="">All Sources</option>' + srcs.map((x) => `<option value="${esc(x)}">${esc(cap(x))}</option>`).join("");
+    $("rl-src").innerHTML = '<option value="">All Sources</option>' + srcs.map((x) => `<option value="${esc(x)}">${esc(pname(x))}</option>`).join("");
     $("rl-src").value = srcs.includes(cur) ? cur : "";
     renderRecent();
   } catch (e) { $("rl-table").innerHTML = `<div class="rl-empty">${esc(e.message)}</div>`; }
@@ -847,7 +869,7 @@ function renderRecent() {
   $("rl-table").innerHTML = `<table><tr><th><input type="checkbox" id="rl-all" aria-label="Select all"></th><th>Name</th><th>Company</th><th>Email</th><th>Source</th><th>Status</th><th>Added</th></tr>${rows.map((r, i) => {
     const nm = `${r.first_name} ${r.last_name}`.trim(), ini = ((r.first_name[0] || "") + (r.last_name[0] || "")).toUpperCase(), st = ST[r.status] || ["fl", r.status];
     const comp = r.domain.split(".")[0];
-    return `<tr><td><input type="checkbox" class="rl-ck" data-i="${i}"></td><td><div class="nmc"><span class="ini" style="background:${AV[(nm.length + i) % AV.length]}">${esc(ini)}</span>${esc(nm)}</div></td><td><div class="co"><span class="cob" style="background:${AV[(comp.length * 3) % AV.length]}">${esc(comp[0] || "?").toUpperCase()}</span>${esc(cap(comp))}</div></td><td>${esc(r.email) || "—"} ${r.email ? `<button type="button" class="cp-b" data-copy="${esc(r.email)}" aria-label="Copy email"><svg class="i" viewBox="0 0 24 24"><use href="#i-copy"/></svg></button>` : ""}</td><td>${r.source ? `<span class="src">${PVH(r.source) || ""}${esc(cap(r.source))}</span>` : ""}</td><td><span class="st ${st[0]}">● ${st[1]}</span></td><td>${esc(rel(r.found_at))}</td></tr>`; }).join("")}</table>`;
+    return `<tr><td><input type="checkbox" class="rl-ck" data-i="${i}"></td><td><div class="nmc"><span class="ini" style="background:${AV[(nm.length + i) % AV.length]}">${esc(ini)}</span>${esc(nm)}</div></td><td><div class="co"><span class="cob" style="background:${AV[(comp.length * 3) % AV.length]}">${esc(comp[0] || "?").toUpperCase()}</span>${esc(cap(comp))}</div></td><td>${esc(r.email) || "—"} ${r.email ? `<button type="button" class="cp-b" data-copy="${esc(r.email)}" aria-label="Copy email"><svg class="i" viewBox="0 0 24 24"><use href="#i-copy"/></svg></button>` : ""}</td><td>${r.source ? `<span class="src">${PVH(r.source) || ""}${esc(pname(r.source))}</span>` : ""}</td><td><span class="st ${st[0]}">● ${st[1]}</span></td><td>${esc(rel(r.found_at))}</td></tr>`; }).join("")}</table>`;
   $("rl-table").dataset.shown = JSON.stringify(rows.map((r) => recentRows.indexOf(r)));
 }
 $("rl-table").addEventListener("click", (e) => {
@@ -963,18 +985,34 @@ function renderNotifs() {
   }));
 }
 function paintUserMenu() { $("so").hidden = !lfAuth; $("so-note").hidden = lfAuth; }
+let meLoaded = false;
+async function loadMe() {
+  if (meLoaded) return;
+  try {
+    const me = await api("/api/me");
+    meLoaded = true;
+    if (!me.email) return;
+    const nm = me.name || me.email.split("@")[0];
+    const ini = nm.split(/[\s._-]+/).filter(Boolean).slice(0, 2).map((x) => x[0].toUpperCase()).join("") || "U";
+    document.querySelector("#usr .av").textContent = ini;
+    document.querySelector("#usr .un").textContent = nm;
+    $("umenu").querySelector(".mh").innerHTML = `${esc(nm)}<small>${esc(me.email)}${me.method ? " · " + esc(me.method) : ""}</small>`;
+  } catch (e) { /* menu keeps its default */ }
+}
 async function refreshNotifs() {
   const [s, q, jobs] = (await Promise.allSettled([api("/api/settings"), api("/api/quota"), api("/api/jobs")])).map((r) => (r.status === "fulfilled" ? r.value : null));
   const list = [];
   if (s) {
-    lfAuth = !!s.auth; paintUserMenu();
-    if (!s.auth) list.push({ id: "auth-off", lvl: "warn", t: "Sign-in is turned off", d: "Anyone with this link can use the app. Set APP_PASSWORD on your server to require a password." });
-    if (!s.keys.REOON_API_KEY) list.push({ id: "no-reoon", lvl: "warn", t: "Add your Reoon key", d: "Emails can’t be verified until it’s set.", go: "settings" });
-    if (!PROVIDERS.some((p) => s.keys[p.toUpperCase() + "_API_KEY"])) list.push({ id: "no-source", lvl: "ok", t: "No data source connected", d: "Add a Hunter, Prospeo or Apollo key to widen your search.", go: "settings" });
+    lfAuth = !!s.auth; paintUserMenu(); loadMe();
+    if (!s.auth) list.push({ id: "auth-off", lvl: "warn", t: "Sign-in is turned off", d: "Anyone with this link can use the app. Set GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and ALLOWED_EMAILS on your server." });
+    if (!s.keys.LEADOCEAN_API_KEY) list.push({ id: "no-leadocean", lvl: "warn", t: "Add your LeadOcean key", d: "LeadOcean is the main source; others are only backup.", go: "settings" });
+    if (!s.keys.REOON_API_KEY && ["APOLLO", "PROSPEO", "HUNTER"].some((p) => s.keys[p + "_API_KEY"])) list.push({ id: "no-reoon", lvl: "warn", t: "Add your Reoon key", d: "Backup-source emails can’t be verified until it’s set.", go: "settings" });
+    if (!PROVIDERS.some((p) => s.keys[p.toUpperCase() + "_API_KEY"])) list.push({ id: "no-source", lvl: "ok", t: "No data source connected", d: "Add your LeadOcean key (Apollo, Prospeo, Hunter as backup).", go: "settings" });
   }
-  (q || []).forEach((x) => {
-    if (x.exhausted) list.push({ id: `q-${x.provider}-out-${x.resets_on}`, lvl: "err", t: `${cap(x.provider)} credits used up`, d: `${x.used}/${x.monthly_limit} used. Resets ${x.resets_on}.`, go: "settings" });
-    else if (x.low) list.push({ id: `q-${x.provider}-low-${x.resets_on}`, lvl: "warn", t: `${cap(x.provider)} credits running low`, d: `${x.remaining} left of ${x.monthly_limit}.`, go: "settings" });
+  (q || []).filter((x) => x.configured).forEach((x) => {
+    if (x.paused_until) list.push({ id: `q-${x.provider}-pause-${x.paused_until}`, lvl: "err", t: `${pname(x.provider)} paused`, d: `${x.paused_reason || "Limit reached"}. Back ${new Date(x.paused_until).toLocaleString()}; using the next source.`, go: "settings" });
+    else if (x.exhausted) list.push({ id: `q-${x.provider}-out-${x.resets_on}`, lvl: "err", t: `${pname(x.provider)} credits used up`, d: `${x.used}/${x.monthly_limit} used. Resets ${x.resets_on}. Using the next source.`, go: "settings" });
+    else if (x.low) list.push({ id: `q-${x.provider}-low-${x.resets_on}`, lvl: "warn", t: `${pname(x.provider)} credits running low`, d: `${x.remaining} left of ${x.monthly_limit}.`, go: "settings" });
   });
   (jobs || []).slice(0, 5).forEach((x) => {
     const name = x.filename || x.id;
@@ -991,3 +1029,26 @@ $("notif-all").addEventListener("click", () => { const s = readSet(); notifs.for
 $("u-set").addEventListener("click", () => { closeMenus(); openTab("keys"); });
 $("so").addEventListener("click", async () => { try { await fetch("/api/logout", { method: "POST" }); } finally { location.href = "/login"; } });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeMenus(); });
+
+// ---------- Resend + LeadOcean account ----------
+$("rs-test").addEventListener("click", async () => {
+  try {
+    const r = await postJson("/api/notify/test", {});
+    setMsg($("rs-msg"), "Test alert sent (" + r.info + "). Save settings first if you just changed them.", "ok");
+  } catch (e) { setMsg($("rs-msg"), e.message, "err"); }
+});
+$("lo-sync").addEventListener("click", async () => {
+  const out = $("lo-account");
+  setMsg(out, "Checking LeadOcean…");
+  try {
+    const r = await api("/api/leadocean/account");
+    const a = r.account || {}, flat = [];
+    const walk = (o, pre) => Object.entries(o || {}).forEach(([k, v]) => {
+      if (v && typeof v === "object" && !Array.isArray(v)) { if (pre.split(".").length < 2) walk(v, pre + k + "."); }
+      else if (!Array.isArray(v) && /plan|used|remaining|limit|reset|when|status|period/i.test(k)) flat.push(`${pre}${k}: ${v}`);
+    });
+    walk(a, "");
+    if (r.quota_state) flat.unshift(`quota state: ${r.quota_state}` + (r.quota_reset ? ` (resets ${r.quota_reset})` : ""));
+    setMsg(out, "LeadOcean — " + (flat.slice(0, 10).join(" · ") || JSON.stringify(a).slice(0, 300)), "ok");
+  } catch (e) { setMsg(out, e.message, "err"); }
+});

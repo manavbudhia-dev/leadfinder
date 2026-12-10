@@ -1,0 +1,50 @@
+# LeadFinder
+
+Find and verify professional emails. **LeadOcean is the main source**; Apollo, Prospeo and Hunter are used automatically when LeadOcean runs out or is paused. Sign in with Google or a one-time email code (sent with Resend).
+
+## How a lead is found
+
+```
+cache ─► LeadOcean ─► Apollo ─► Prospeo ─► Hunter ─► pattern guess (needs Reoon)
+          │ order set by PROVIDER_ORDER / Settings → Options → Search order
+          └ 402 (free allowance spent) or 429 fair-use pace → paused, next source used,
+            alert email sent; LeadOcean comes back by itself at X-Quota-Reset
+```
+
+- **Name + domain:** LeadOcean people search (`q` = name, `domain` = company) → matching person → `/v2/people/email/work`.
+- **LinkedIn URL:** LeadOcean `/v1/people/enrich` with `reveal_email`, then Prospeo / Apollo.
+- **Verification:** emails LeadOcean marks `verified` are trusted as valid (no Reoon credit spent; set `LEADOCEAN_REVERIFY=1` to re-check). Apollo / Prospeo / Hunter results and pattern guesses go through Reoon. Without a Reoon key, unconfirmed emails are saved as *risky*.
+- **Credits:** LeadOcean bills one record per search row returned and per email lookup; the app counts that from each response. Free plan = 1,000 records, once. On a paid plan set `LEADOCEAN_LIMIT` high. *Dashboard → Check LeadOcean account* shows the real numbers.
+
+## Sign-in
+
+Only addresses in `ALLOWED_EMAILS` get in (`you@gmail.com, @yourcompany.com`). If it is empty, nobody can sign in with Google or a code.
+
+**Google**
+1. console.cloud.google.com → APIs & Services → OAuth consent screen (External, add yourself as a test user or publish).
+2. Credentials → Create credentials → OAuth client ID → *Web application*.
+3. Authorized redirect URI: `https://<your-domain>/auth/google/callback`.
+4. Put the client ID and secret in `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`.
+
+Behind Caddy/nginx set `TRUST_PROXY=1` (or set `GOOGLE_REDIRECT_URI` explicitly) so the redirect is `https`.
+
+**Email code** — turns on when `RESEND_API_KEY` + `RESEND_FROM` are set: a 6-digit code, 10 minutes, 5 tries, one per minute.
+
+**Password** — `APP_PASSWORD` still works if set; leave it empty to turn it off.
+
+## Resend
+
+Used for sign-in codes and alerts to `NOTIFY_EMAIL`: a source ran out (and which one is used next), a job finished, a job paused. Choose events in Settings or with `NOTIFY_EVENTS`. `RESEND_FROM` must be on a domain verified in Resend.
+
+Resend is **not** used to email leads: its Acceptable Use Policy forbids cold outreach and scraped lists, so sending prospects through it risks the account. Push leads to Instantly, Smartlead or lemlist (Automation tab) instead.
+
+## Run
+
+```bash
+cp .env.example .env      # fill in SECRET_KEY, ALLOWED_EMAILS, GOOGLE_*, LEADOCEAN_API_KEY, RESEND_*
+docker compose --profile https up -d --build     # with Caddy + DOMAIN for HTTPS
+# or: pip install -r requirements.txt && python app.py   (dev, http://127.0.0.1:5000)
+python -m unittest discover tests -v             # all HTTP calls are mocked
+```
+
+API keys, limits, order and Resend settings can also be set in the UI (stored encrypted with `SECRET_KEY`). Google client ID/secret and `ALLOWED_EMAILS` are server-only on purpose.

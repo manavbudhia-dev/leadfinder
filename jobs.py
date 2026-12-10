@@ -19,6 +19,7 @@ DB_LOCK = threading.Lock()  # fresh-DB init race se bachata hai (app bhi yahi us
 
 _worker = None
 _worker_lock = threading.Lock()
+ON_PAUSED = None  # app.py set karta hai: ON_PAUSED(job_id, reason) -> alert email
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -192,6 +193,11 @@ def _loop(process_func, pause_check, on_done):
             if paused:
                 conn.execute("UPDATE jobs SET status='paused', error=? WHERE id=?", (pause_reason, job["id"]))
                 conn.commit()
+                if ON_PAUSED:
+                    try:
+                        ON_PAUSED(job["id"], pause_reason)
+                    except Exception:
+                        pass
             else:
                 conn.execute("UPDATE jobs SET status='done' WHERE id=?", (job["id"],))
                 conn.commit()

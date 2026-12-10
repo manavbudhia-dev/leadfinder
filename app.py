@@ -423,6 +423,60 @@ def login():
     return jsonify({"error": "Galat password."}), 401
 
 
+NOTIF_STATES = ("read", "dismissed")
+
+
+def _notif_user():
+    return session.get("email", "") or ""
+
+
+def _notif_table(conn):
+    conn.execute("""CREATE TABLE IF NOT EXISTS notif_state (
+        user TEXT, id TEXT, state TEXT, at TEXT, PRIMARY KEY (user, id))""")
+
+
+@app.get("/api/notifications/state")
+def notif_state():
+    """Read/dismissed notification ids for this user — shared across all their devices."""
+    conn = db()
+    try:
+        _notif_table(conn)
+        rows = conn.execute("SELECT id, state FROM notif_state WHERE user=? ORDER BY at DESC LIMIT 500",
+                            (_notif_user(),)).fetchall()
+    finally:
+        conn.close()
+    out = {k: [] for k in NOTIF_STATES}
+    for r in rows:
+        out[r["state"]].append(r["id"])
+    return jsonify(out)
+
+
+@app.post("/api/notifications/state")
+def notif_state_set():
+    body = request.get_json(silent=True) or {}
+    state = body.get("state", "read")
+    ids = [str(x)[:200] for x in (body.get("ids") or []) if str(x).strip()][:200]
+    if state not in NOTIF_STATES:
+        return jsonify({"error": "state must be read or dismissed"}), 400
+    conn = db()
+    try:
+        _notif_table(conn)
+        now = datetime.now().isoformat(timespec="seconds")
+        for nid in ids:
+            # dismissed wins over read; read never downgrades dismissed
+            if state == "read":
+                conn.execute("INSERT OR IGNORE INTO notif_state VALUES (?,?,?,?)", (_notif_user(), nid, state, now))
+            else:
+                conn.execute("INSERT OR REPLACE INTO notif_state VALUES (?,?,?,?)", (_notif_user(), nid, state, now))
+        # keep the table small
+        conn.execute("""DELETE FROM notif_state WHERE user=? AND id NOT IN
+            (SELECT id FROM notif_state WHERE user=? ORDER BY at DESC LIMIT 500)""", (_notif_user(), _notif_user()))
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({"ok": True, "count": len(ids)})
+
+
 @app.post("/api/logout")
 def logout():
     session.clear()

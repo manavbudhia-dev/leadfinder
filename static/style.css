@@ -271,3 +271,15 @@ details.adv[open] .opts{animation:fieldIn .22s var(--ease);margin-top:10px}
 .seg .seg-b{background:none;border:0;padding:0 14px}
 .seg .seg-b:hover:not(.on){color:#dfe4ff}
 .in.sel select{appearance:none;-webkit-appearance:none;cursor:pointer}
+
+/* notifications: row with dismiss, badge exit */
+.ni{padding:0;align-items:stretch;gap:0;transition:opacity .2s,transform .2s,max-height .2s;max-height:200px}
+.ni:before{margin:15px 0 0 12px}
+.ni-go{display:flex;gap:10px;align-items:flex-start;flex:1;min-width:0;background:none;border:0;border-radius:0;padding:10px 8px 10px 10px;text-align:left;color:inherit;font:inherit}
+.ni-x{flex:none;align-self:center;margin-right:8px;width:26px;height:26px;display:grid;place-items:center;border:0;border-radius:6px;background:none;color:var(--mu);opacity:0;transition:opacity .15s,background .15s,color .15s}
+.ni:hover .ni-x,.ni-x:focus-visible{opacity:1}.ni-x:hover{background:#232a52;color:#fff}
+.ni-x svg{width:14px;height:14px}
+.ni.gone{opacity:0;transform:translateX(16px);max-height:0;border-bottom-width:0}
+@media (hover:none){.ni-x{opacity:1}}
+#bell-n{transition:transform .2s var(--spring),opacity .2s}
+#bell-n.bye{transform:scale(0);opacity:0}

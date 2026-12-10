@@ -16,13 +16,57 @@ let currentJobId = null;
 let jobTimer = null;
 let currentJob = null;
 
+const TOAST_MSGS = new Set(["settings-msg", "oc-msg", "rs-msg", "sch-msg", "hist-msg", "wh-msg"]);
 function setMsg(el, text, kind) {
+  if (!el) return;
+  if (kind === "ok" && text && TOAST_MSGS.has(el.id)) { el.textContent = ""; el.className = "msg"; toast(text); return; }
   el.textContent = text || "";
   el.className = "msg" + (kind ? " " + kind : "");
+  if (text) { el.classList.remove("in-anim"); void el.offsetWidth; el.classList.add("in-anim"); }
+}
+
+// ---------- micro-interactions ----------
+const reduceMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+function toast(text, kind = "ok") {
+  let box = $("toasts");
+  if (!box) { box = document.createElement("div"); box.id = "toasts"; box.setAttribute("role", "status"); document.body.appendChild(box); }
+  const t = document.createElement("div");
+  t.className = "toast " + kind;
+  t.innerHTML = `<svg class="i" viewBox="0 0 24 24"><use href="#i-${kind === "ok" ? "check" : "x"}"/></svg><span></span>`;
+  t.querySelector("span").textContent = text;
+  box.appendChild(t);
+  setTimeout(() => { t.classList.add("out"); setTimeout(() => t.remove(), 260); }, 2600);
+}
+// The button you just clicked shows a spinner while its request runs.
+let lastBtn = null, lastBtnAt = 0, inflight = 0;
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("button.btn, .btn[type=submit]");
+  if (b) { lastBtn = b; lastBtnAt = performance.now(); }
+}, true);
+function markBusy() {
+  const b = lastBtn && performance.now() - lastBtnAt < 120 ? lastBtn : null;
+  if (!b) return () => {};
+  b.classList.add("busy"); b.setAttribute("aria-busy", "true");
+  return () => { b.classList.remove("busy"); b.removeAttribute("aria-busy"); };
+}
+function countUp(el, to) {
+  if (!el) return;
+  const from = +el.dataset.n || 0; el.dataset.n = to;
+  if (reduceMotion() || from === to) { el.textContent = to; return; }
+  const t0 = performance.now(), d = 600;
+  const step = (t) => { const k = Math.min(1, (t - t0) / d), e = 1 - Math.pow(1 - k, 3); el.textContent = Math.round(from + (to - from) * e); if (k < 1) requestAnimationFrame(step); };
+  requestAnimationFrame(step);
+}
+function copyText(btn, text) {
+  (navigator.clipboard ? navigator.clipboard.writeText(text) : Promise.reject()).catch(() => {});
+  btn.classList.add("copied");
+  setTimeout(() => btn.classList.remove("copied"), 1400);
 }
 
 async function api(path, opts) {
-  const res = await fetch(path, opts);
+  const done = opts && opts.method && opts.method !== "GET" ? markBusy() : () => {};
+  let res;
+  try { res = await fetch(path, opts); } finally { done(); }
   if (res.status === 401) {
     location.href = "/login";
     throw new Error("Login zaruri hai.");
@@ -163,6 +207,7 @@ document.querySelectorAll(".tab").forEach((btn) => {
     document.body.dataset.tab = btn.dataset.tab;
     document.querySelectorAll(".panel").forEach((p) =>
       p.classList.toggle("active", p.id === "tab-" + btn.dataset.tab));
+    moveNavPill();
     if (btn.dataset.tab === "single") loadRecent();
     if (btn.dataset.tab === "dash") loadDashboard();
     if (btn.dataset.tab === "csv") loadJobsList();
@@ -170,6 +215,17 @@ document.querySelectorAll(".tab").forEach((btn) => {
     if (btn.dataset.goto) setTimeout(() => $(btn.dataset.goto).scrollIntoView({ behavior: "smooth" }), 150);
   });
 });
+
+function moveNavPill() {
+  const nav = document.querySelector("nav.m"), act = nav && nav.querySelector("button.active");
+  if (!act) return;
+  let pill = nav.querySelector(".pill-k");
+  if (!pill) { pill = document.createElement("span"); pill.className = "pill-k"; nav.prepend(pill); }
+  pill.style.transform = `translate(${act.offsetLeft}px, ${act.offsetTop}px)`;
+  pill.style.width = act.offsetWidth + "px"; pill.style.height = act.offsetHeight + "px";
+}
+window.addEventListener("resize", moveNavPill);
+requestAnimationFrame(moveNavPill);
 
 function openTab(name) {
   document.querySelector(`[data-tab=${name}]`).click();
@@ -198,35 +254,74 @@ async function loadAlerts() {
 }
 
 // ---------- single lead ----------
-$("find-btn").addEventListener("click", async () => {
-  const payload = {
-    first_name: $("first").value,
-    last_name: $("last").value,
-    domain: $("domain").value,
-    linkedin_url: $("linkedin").value.trim(),
-  };
-  const btn = $("find-btn");
-  btn.disabled = true;
-  setMsg($("single-msg"), "Dhundh raha hoon aur verify kar raha hoon...", "warn");
-  $("single-result").classList.add("hidden");
+let findMode = "name";
+document.querySelectorAll(".seg-b").forEach((b) => b.addEventListener("click", () => {
+  findMode = b.dataset.mode;
+  document.querySelectorAll(".seg-b").forEach((x) => { x.classList.toggle("on", x === b); x.setAttribute("aria-selected", String(x === b)); });
+  document.querySelector(".seg").dataset.mode = findMode;
+  document.querySelectorAll(".m-name").forEach((el) => { el.hidden = findMode !== "name"; });
+  document.querySelector(".m-li").hidden = findMode !== "li";
+  setMsg($("single-msg"), "");
+  (findMode === "name" ? $("first") : $("linkedin")).focus();
+}));
+
+const RES_TEXT = {
+  valid: ["Verified", "Safe to email."],
+  risky: ["Needs a check", "The mailbox exists on a catch-all domain or could not be confirmed."],
+  not_found: ["No email found", "None of your sources had this person. Check the spelling or the company website."],
+};
+function renderResult(r, who) {
+  const card = $("single-result"), st = r.email ? r.status : "not_found", [title, sub] = RES_TEXT[st] || RES_TEXT.not_found;
+  const seal = st === "valid"
+    ? '<svg class="seal" viewBox="0 0 40 40" aria-hidden="true"><circle cx="20" cy="20" r="17"/><path d="m12.5 20.5 5 5 10-11"/></svg>'
+    : st === "risky"
+    ? '<svg class="seal" viewBox="0 0 40 40" aria-hidden="true"><circle cx="20" cy="20" r="17"/><path d="M20 12v10M20 27.5v.5"/></svg>'
+    : '<svg class="seal" viewBox="0 0 40 40" aria-hidden="true"><circle cx="20" cy="20" r="17"/><path d="m15 15 10 10M25 15 15 25"/></svg>';
+  card.className = "res " + st;
+  card.innerHTML = `${seal}<div class="rb"><div class="rt">${esc(title)}${r.source ? `<span class="src">${PVH(r.source) || ""}${esc(pname(r.source))}</span>` : ""}</div>
+    ${r.email ? `<div class="re"><span class="em">${esc(r.email)}</span><button type="button" class="cp-b big" aria-label="Copy email"><svg class="i a" viewBox="0 0 24 24"><use href="#i-copy"/></svg><svg class="i b" viewBox="0 0 24 24"><use href="#i-check"/></svg><span class="tip">Copied</span></button></div>` : ""}
+    <div class="rs">${esc(who ? who + ". " : "")}${esc(sub)}</div></div>`;
+  const cp = card.querySelector(".cp-b");
+  if (cp) cp.addEventListener("click", () => copyText(cp, r.email));
+}
+function shake(el) {
+  if (!el) return;
+  el.classList.remove("shake"); void el.offsetWidth; el.classList.add("shake");
+  el.addEventListener("animationend", () => el.classList.remove("shake"), { once: true });
+}
+
+$("find-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const payload = findMode === "li"
+    ? { linkedin_url: $("linkedin").value.trim() }
+    : { first_name: $("first").value.trim(), last_name: $("last").value.trim(), domain: $("domain").value.trim() };
+  const empty = (findMode === "li" ? ["linkedin"] : ["first", "last", "domain"]).filter((id) => !$(id).value.trim());
+  if (empty.length) {
+    empty.forEach((id) => { const box = $(id).closest(".in"); box.classList.add("bad"); shake(box); $(id).addEventListener("input", () => box.classList.remove("bad"), { once: true }); });
+    $(empty[0]).focus();
+    setMsg($("single-msg"), findMode === "li" ? "Paste a LinkedIn profile URL." : "Fill in first name, last name and company website.", "err");
+    return;
+  }
+  const btn = $("find-btn"), label = btn.querySelector("span");
+  btn.disabled = true; btn.classList.add("busy"); label.textContent = "Searching";
+  setMsg($("single-msg"), "");
+  const card = $("single-result");
+  card.className = "res loading";
+  card.innerHTML = '<span class="sk c"></span><div class="rb"><span class="sk w1"></span><span class="sk w2"></span></div>';
   $("single-log-wrap").classList.add("hidden");
   try {
     const r = await postJson("/api/find", payload);
-    setMsg($("single-msg"), "");
-    const card = $("single-result");
-    card.className = "card " + r.status;
-    card.textContent = r.email
-      ? `${STATUS_LABEL[r.status]}: ${r.email} (source: ${r.source})`
-      : STATUS_LABEL.not_found;
-    card.classList.remove("hidden");
+    const who = r.first_name ? `${r.first_name} ${r.last_name || ""}`.trim() : (findMode === "name" ? `${payload.first_name} ${payload.last_name}` : "");
+    renderResult(r, who);
     $("single-log").textContent = r.log || "-";
     $("single-log-wrap").classList.remove("hidden");
     loadAlerts();
-    loadRecent();
-  } catch (e) {
-    setMsg($("single-msg"), e.message, "err");
+    loadRecent().then(() => { const row = document.querySelector("#rl-table tr:nth-child(2)"); if (row && r.email) row.classList.add("flash"); });
+  } catch (err) {
+    card.className = "res hidden";
+    setMsg($("single-msg"), err.message, "err");
   } finally {
-    btn.disabled = false;
+    btn.disabled = false; btn.classList.remove("busy"); label.textContent = "Find email";
   }
 });
 
@@ -809,10 +904,6 @@ function paintSettings(s) {
     if ($("rl-" + p)) $("rl-" + p).textContent = `${s.limits[p]} / month`;
   });
   PROVIDERS.forEach((p) => { const on = !!s.keys[p.toUpperCase() + "_API_KEY"]; document.querySelectorAll(`[data-sp="${p}"]`).forEach((e) => e.classList.toggle("off", !on)); });
-  $("a-toggle").classList.toggle("off", !s.flags.push_valid);
-  $("a-valid").checked = s.flags.push_only_valid;
-  $("a-webhook").value = "";
-  $("a-webhook").placeholder = s.webhook_set ? "•••••• (set)" : "https://hooks.zapier.com/...";
   $("src-active").textContent = `${active} source${active === 1 ? "" : "s"} active`;
   $("st-src").textContent = active;
 }
@@ -821,13 +912,13 @@ function paintStats(quota, stats) {
   const total = Object.values(sc).reduce((a, b) => a + b, 0), valid = sc.valid || 0;
   const rows = quota.filter((q) => PROVIDERS.includes(q.provider) && q.configured);
   const used = rows.reduce((a, q) => a + q.used, 0), lim = rows.reduce((a, q) => a + q.monthly_limit, 0);
-  $("st-total").textContent = total; $("st-valid").textContent = valid;
+  countUp($("st-total"), total); countUp($("st-valid"), valid);
   $("st-rate").textContent = `${total ? Math.round((valid / total) * 100) : 0}% success rate`;
-  $("st-used").textContent = used; $("st-lim").textContent = lim;
+  countUp($("st-used"), used); $("st-lim").textContent = lim;
   $("st-bar").style.width = (lim ? Math.min(100, (used / lim) * 100) : 0) + "%";
-  $("pp-found").textContent = total; $("pp-valid").textContent = valid;
-  $("pp-sent").textContent = ["contacted", "replied", "interested", "closed"].reduce((a, k) => a + (pc[k] || 0), 0);
-  $("pp-replied").textContent = pc.replied || 0;
+  countUp($("pp-found"), total); countUp($("pp-valid"), valid);
+  countUp($("pp-sent"), ["contacted", "replied", "interested", "closed"].reduce((a, k) => a + (pc[k] || 0), 0));
+  countUp($("pp-replied"), pc.replied || 0);
 }
 const dz = $("dropzone");
 ["dragover", "dragenter"].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.add("drag"); }));
@@ -869,12 +960,12 @@ function renderRecent() {
   $("rl-table").innerHTML = `<table><tr><th><input type="checkbox" id="rl-all" aria-label="Select all"></th><th>Name</th><th>Company</th><th>Email</th><th>Source</th><th>Status</th><th>Added</th></tr>${rows.map((r, i) => {
     const nm = `${r.first_name} ${r.last_name}`.trim(), ini = ((r.first_name[0] || "") + (r.last_name[0] || "")).toUpperCase(), st = ST[r.status] || ["fl", r.status];
     const comp = r.domain.split(".")[0];
-    return `<tr><td><input type="checkbox" class="rl-ck" data-i="${i}"></td><td><div class="nmc"><span class="ini" style="background:${AV[(nm.length + i) % AV.length]}">${esc(ini)}</span>${esc(nm)}</div></td><td><div class="co"><span class="cob" style="background:${AV[(comp.length * 3) % AV.length]}">${esc(comp[0] || "?").toUpperCase()}</span>${esc(cap(comp))}</div></td><td>${esc(r.email) || "—"} ${r.email ? `<button type="button" class="cp-b" data-copy="${esc(r.email)}" aria-label="Copy email"><svg class="i" viewBox="0 0 24 24"><use href="#i-copy"/></svg></button>` : ""}</td><td>${r.source ? `<span class="src">${PVH(r.source) || ""}${esc(pname(r.source))}</span>` : ""}</td><td><span class="st ${st[0]}">● ${st[1]}</span></td><td>${esc(rel(r.found_at))}</td></tr>`; }).join("")}</table>`;
+    return `<tr><td><input type="checkbox" class="rl-ck" data-i="${i}"></td><td><div class="nmc"><span class="ini" style="background:${AV[(nm.length + i) % AV.length]}">${esc(ini)}</span>${esc(nm)}</div></td><td><div class="co"><span class="cob" style="background:${AV[(comp.length * 3) % AV.length]}">${esc(comp[0] || "?").toUpperCase()}</span>${esc(cap(comp))}</div></td><td>${esc(r.email) || "—"} ${r.email ? `<button type="button" class="cp-b" data-copy="${esc(r.email)}" aria-label="Copy email"><svg class="i a" viewBox="0 0 24 24"><use href="#i-copy"/></svg><svg class="i b" viewBox="0 0 24 24"><use href="#i-check"/></svg><span class="tip">Copied</span></button>` : ""}</td><td>${r.source ? `<span class="src">${PVH(r.source) || ""}${esc(pname(r.source))}</span>` : ""}</td><td><span class="st ${st[0]}">● ${st[1]}</span></td><td>${esc(rel(r.found_at))}</td></tr>`; }).join("")}</table>`;
   $("rl-table").dataset.shown = JSON.stringify(rows.map((r) => recentRows.indexOf(r)));
 }
 $("rl-table").addEventListener("click", (e) => {
   const b = e.target.closest("[data-copy]");
-  if (b) { navigator.clipboard && navigator.clipboard.writeText(b.dataset.copy); b.style.color = "#4ade80"; setTimeout(() => { b.style.color = ""; }, 900); }
+  if (b) copyText(b, b.dataset.copy);
   if (e.target.id === "rl-all") document.querySelectorAll(".rl-ck").forEach((c) => { c.checked = e.target.checked; });
 });
 $("rl-q").addEventListener("input", () => { clearTimeout(recentTimer); recentTimer = setTimeout(loadRecent, 250); });
@@ -891,21 +982,13 @@ $("rl-export").addEventListener("click", () => {
 async function saveFlag(flags, msgEl) {
   try { await postJson("/api/settings", { flags }); await loadSettings(); } catch (e) { setMsg(msgEl, e.message, "err"); }
 }
-$("a-toggle").addEventListener("click", async () => {
-  const on = $("a-toggle").classList.contains("off");
-  await saveFlag({ push_valid: on }, $("a-msg"));
-  setMsg($("a-msg"), on ? "Auto-push is on." : "Auto-push is off.", "ok");
-});
-$("a-valid").addEventListener("change", () => saveFlag({ push_only_valid: $("a-valid").checked }, $("a-msg")));
-async function saveWebhook() {
-  const v = $("a-webhook").value.trim();
-  if (v) { await postJson("/api/settings", { webhook_url: v }); await loadSettings(); }
-}
-$("a-webhook").addEventListener("change", () => saveWebhook().then(() => setMsg($("a-msg"), "Webhook saved ✅", "ok")).catch((e) => setMsg($("a-msg"), e.message, "err")));
-$("a-test").addEventListener("click", async () => {
-  setMsg($("a-msg"), "Sending test...", "warn");
-  try { await saveWebhook(); const r = await postJson("/api/webhook/test"); setMsg($("a-msg"), `Webhook responded: ${r.info} ✅`, "ok"); }
-  catch (e) { setMsg($("a-msg"), e.message.includes("HTTP") || e.message ? e.message : "Webhook test failed", "err"); }
+$("wh-test").addEventListener("click", async () => {
+  try {
+    const v = $("webhook-url").value.trim();
+    if (v) { await postJson("/api/settings", { webhook_url: v }); await loadSettings(); }
+    const r = await postJson("/api/webhook/test");
+    setMsg($("wh-msg"), `Test sent. Your webhook answered ${r.info}.`, "ok");
+  } catch (e) { setMsg($("wh-msg"), e.message, "err"); }
 });
 
 // ---------- outreach toggle + platform picker ----------
@@ -970,7 +1053,10 @@ function toggleMenu(id, btn) {
 }
 function paintBell() {
   const unread = notifs.filter((n) => !readSet().has(n.id)).length;
+  const prev = +($("bell-n").dataset.n || 0);
+  $("bell-n").dataset.n = unread;
   $("bell-n").textContent = unread > 9 ? "9+" : unread;
+  if (unread > prev) shake($("bell"));
   $("bell-n").classList.toggle("hidden", !unread);
   $("bell").setAttribute("aria-label", unread ? `Notifications, ${unread} unread` : "Notifications");
 }

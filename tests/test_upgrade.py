@@ -366,5 +366,20 @@ class NotifyTest(Base):
         self.assertEqual(post.call_args.kwargs["json"]["to"], ["me@zealcoder.in"])
 
 
+class NotifStateTest(Base):
+    def test_read_and_dismiss_persist_per_user(self):
+        c = self.client
+        self.assertEqual(c.get("/api/notifications/state").json, {"read": [], "dismissed": []})
+        c.post("/api/notifications/state", json={"state": "read", "ids": ["a", "b"]})
+        c.post("/api/notifications/state", json={"state": "dismissed", "ids": ["b"]})
+        c.post("/api/notifications/state", json={"state": "read", "ids": ["b"]})  # never un-dismisses
+        st = c.get("/api/notifications/state").json
+        self.assertEqual((sorted(st["read"]), st["dismissed"]), (["a"], ["b"]))
+        # Another browser (new session, same no-auth user) sees the same state.
+        st2 = webapp.app.test_client().get("/api/notifications/state").json
+        self.assertEqual(st2["dismissed"], ["b"])
+        self.assertEqual(c.post("/api/notifications/state", json={"state": "x", "ids": ["a"]}).status_code, 400)
+
+
 if __name__ == "__main__":
     unittest.main()

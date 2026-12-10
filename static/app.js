@@ -1036,10 +1036,32 @@ loadRecent();
 
 
 // ---------- menus, notifications, sign out ----------
+// Read / dismissed state lives on the server (per signed-in user), so the badge is the
+// same on every device and survives incognito. localStorage is only a fast local cache.
 const LS_READ = "lf_notif_read";
-let notifs = [], lfAuth = false;
-const readSet = () => { try { return new Set(JSON.parse(localStorage.getItem(LS_READ) || "[]")); } catch (e) { return new Set(); } };
-const saveRead = (s) => { try { localStorage.setItem(LS_READ, JSON.stringify([...s].slice(-200))); } catch (e) { /* storage blocked */ } };
+let notifs = [], lfAuth = false, stateLoaded = false, openFresh = new Set();
+const NS = { read: new Set(), dismissed: new Set() };
+try { JSON.parse(localStorage.getItem(LS_READ) || "[]").forEach((id) => NS.read.add(id)); } catch (e) { /* storage blocked */ }
+const readSet = () => NS.read;
+const visibleNotifs = () => notifs.filter((n) => !NS.dismissed.has(n.id));
+function cacheRead() { try { localStorage.setItem(LS_READ, JSON.stringify([...NS.read].slice(-300))); } catch (e) { /* storage blocked */ } }
+async function loadNotifState() {
+  try {
+    const st = await api("/api/notifications/state");
+    const legacy = [...NS.read].filter((id) => !st.read.includes(id) && !st.dismissed.includes(id));
+    st.read.forEach((id) => NS.read.add(id));
+    st.dismissed.forEach((id) => { NS.dismissed.add(id); NS.read.add(id); });
+    if (legacy.length && !stateLoaded) pushNotifState("read", legacy);
+    stateLoaded = true;
+  } catch (e) { /* offline: keep the local cache */ }
+}
+function pushNotifState(state, ids) {
+  if (!ids.length) return;
+  ids.forEach((id) => { NS.read.add(id); if (state === "dismissed") NS.dismissed.add(id); });
+  cacheRead();
+  fetch("/api/notifications/state", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ state, ids }) }).catch(() => {});
+}
+const saveRead = (s) => pushNotifState("read", [...s].filter((id) => notifs.some((n) => n.id === id)));
 function closeMenus() {
   ["notif", "umenu"].forEach((id) => { $(id).hidden = true; });
   $("bell").setAttribute("aria-expanded", "false"); $("usr").setAttribute("aria-expanded", "false");
@@ -1049,26 +1071,46 @@ function toggleMenu(id, btn) {
   closeMenus();
   $(id).hidden = !open;
   btn.setAttribute("aria-expanded", String(open));
-  if (open && id === "notif") renderNotifs();
+  if (open && id === "notif") {
+    // Opening the panel = you've seen them: badge clears, new ones keep a dot while it's open.
+    const vis = visibleNotifs();
+    openFresh = new Set(vis.filter((n) => !NS.read.has(n.id)).map((n) => n.id));
+    renderNotifs();
+    pushNotifState("read", [...openFresh]);
+    paintBell();
+  }
 }
 function paintBell() {
-  const unread = notifs.filter((n) => !readSet().has(n.id)).length;
+  const unread = visibleNotifs().filter((n) => !NS.read.has(n.id)).length;
   const prev = +($("bell-n").dataset.n || 0);
   $("bell-n").dataset.n = unread;
   $("bell-n").textContent = unread > 9 ? "9+" : unread;
   if (unread > prev) shake($("bell"));
-  $("bell-n").classList.toggle("hidden", !unread);
+  if (!unread && prev && !$("bell-n").classList.contains("hidden")) {
+    $("bell-n").classList.add("bye");
+    setTimeout(() => { $("bell-n").classList.remove("bye"); $("bell-n").classList.add("hidden"); }, 220);
+  } else $("bell-n").classList.toggle("hidden", !unread);
   $("bell").setAttribute("aria-label", unread ? `Notifications, ${unread} unread` : "Notifications");
 }
 function renderNotifs() {
-  const rd = readSet(), box = $("notif-list");
-  if (!notifs.length) { box.innerHTML = '<div class="nz">You’re all caught up.</div>'; return; }
-  box.innerHTML = notifs.map((n, i) => `<button type="button" class="ni ${rd.has(n.id) ? "" : "u"}" data-i="${i}"><span class="lv ${n.lvl}"></span><span><b>${esc(n.t)}</b><span class="d">${esc(n.d)}</span></span></button>`).join("");
-  box.querySelectorAll(".ni").forEach((b) => b.addEventListener("click", () => {
-    const n = notifs[+b.dataset.i], s = readSet(); s.add(n.id); saveRead(s); paintBell(); closeMenus();
-    if (n.go === "settings") openTab("keys");
-    if (n.go === "job") { openTab("csv"); openJob(n.job); }
-  }));
+  const box = $("notif-list"), vis = visibleNotifs();
+  $("notif-all").hidden = !vis.length;
+  if (!vis.length) { box.innerHTML = '<div class="nz">You’re all caught up.</div>'; return; }
+  box.innerHTML = vis.map((n) => `<div class="ni ${openFresh.has(n.id) || !NS.read.has(n.id) ? "u" : ""}" data-id="${esc(n.id)}"><button type="button" class="ni-go"><span class="lv ${n.lvl}"></span><span><b>${esc(n.t)}</b><span class="d">${esc(n.d)}</span></span></button><button type="button" class="ni-x" aria-label="Dismiss notification" title="Dismiss"><svg class="i" viewBox="0 0 24 24"><use href="#i-x"/></svg></button></div>`).join("");
+  box.querySelectorAll(".ni").forEach((row) => {
+    const n = vis.find((x) => x.id === row.dataset.id);
+    row.querySelector(".ni-go").addEventListener("click", () => {
+      pushNotifState("read", [n.id]); paintBell(); closeMenus();
+      if (n.go === "settings") openTab("keys");
+      if (n.go === "job") { openTab("csv"); openJob(n.job); }
+    });
+    row.querySelector(".ni-x").addEventListener("click", (e) => {
+      e.stopPropagation();
+      row.classList.add("gone");
+      pushNotifState("dismissed", [n.id]);
+      setTimeout(() => { renderNotifs(); paintBell(); }, 200);
+    });
+  });
 }
 function paintUserMenu() { $("so").hidden = !lfAuth; $("so-note").hidden = lfAuth; }
 let meLoaded = false;
@@ -1086,7 +1128,7 @@ async function loadMe() {
   } catch (e) { /* menu keeps its default */ }
 }
 async function refreshNotifs() {
-  const [s, q, jobs] = (await Promise.allSettled([api("/api/settings"), api("/api/quota"), api("/api/jobs")])).map((r) => (r.status === "fulfilled" ? r.value : null));
+  const [s, q, jobs] = (await Promise.allSettled([api("/api/settings"), api("/api/quota"), api("/api/jobs"), loadNotifState()])).map((r) => (r.status === "fulfilled" ? r.value : null));
   const list = [];
   if (s) {
     lfAuth = !!s.auth; paintUserMenu(); loadMe();
@@ -1111,7 +1153,16 @@ async function refreshNotifs() {
 $("bell").addEventListener("click", (e) => { e.stopPropagation(); toggleMenu("notif", $("bell")); });
 $("usr").addEventListener("click", (e) => { e.stopPropagation(); toggleMenu("umenu", $("usr")); });
 document.addEventListener("click", (e) => { if (!e.target.closest(".menu")) closeMenus(); });
-$("notif-all").addEventListener("click", () => { const s = readSet(); notifs.forEach((n) => s.add(n.id)); saveRead(s); paintBell(); renderNotifs(); });
+$("notif-all").addEventListener("click", (e) => {
+  e.stopPropagation();
+  const ids = visibleNotifs().map((n) => n.id);
+  document.querySelectorAll("#notif-list .ni").forEach((r) => r.classList.add("gone"));
+  pushNotifState("dismissed", ids);
+  setTimeout(() => { renderNotifs(); paintBell(); }, 200);
+});
+// Notifications refresh every minute so a finished job or a paused source shows up without reloading.
+setInterval(() => { if (document.visibilityState === "visible") refreshNotifs(); }, 60000);
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") refreshNotifs(); });
 $("u-set").addEventListener("click", () => { closeMenus(); openTab("keys"); });
 $("so").addEventListener("click", async () => { try { await fetch("/api/logout", { method: "POST" }); } finally { location.href = "/login"; } });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeMenus(); });

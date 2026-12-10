@@ -9,7 +9,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir --default-timeout=100 --retries=10 -r requirements.txt
 
-COPY app.py lead_pipeline.py settings_store.py jobs.py throttle.py backup.py linkedin.py outreach.py sheets.py ./
+COPY app.py auth.py notify.py lead_pipeline.py settings_store.py jobs.py throttle.py backup.py linkedin.py outreach.py sheets.py ./
 COPY static ./static
 
 RUN useradd --create-home appuser \

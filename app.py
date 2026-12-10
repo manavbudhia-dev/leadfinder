@@ -3,10 +3,13 @@ Lead Finder web app: Flask API + vanilla JS frontend, production-ready.
 
 Local dev:   python app.py            -> http://127.0.0.1:5000 (no auth)
 Production:  gunicorn -w 1 --threads 8 --timeout 300 -b 0.0.0.0:8000 app:app
-             (APP_PASSWORD set karna zaruri hai public server par)
+             (public server par sign-in zaruri: Google / email code / APP_PASSWORD)
 
 Env:
-    APP_PASSWORD / SECRET_KEY / DATA_DIR / DB_PATH   (basic)
+    SECRET_KEY / DATA_DIR / DB_PATH                  (basic)
+    ALLOWED_EMAILS / GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET / APP_PASSWORD  (sign-in, see auth.py)
+    RESEND_API_KEY / RESEND_FROM / NOTIFY_EMAIL      (login codes + alerts, see notify.py)
+    LEADOCEAN_API_KEY / PROVIDER_ORDER               (lead sources, see lead_pipeline.py)
     PATTERN_GUESS / PUSH_VALID / WEBHOOK_URL         (features)
     PARALLEL_LEADS=3            batch concurrency
     PROVIDER_MIN_INTERVAL=0.5   per-provider rate limit (seconds)
@@ -34,23 +37,29 @@ import requests
 from flask import Flask, Response, jsonify, redirect, request, send_from_directory, session
 from werkzeug.middleware.proxy_fix import ProxyFix
 
+import auth
 import backup
 import jobs
 import lead_pipeline as lp
 import linkedin
+import notify
 import outreach
 import settings_store
 import sheets
 import throttle
 
 app = Flask(__name__, static_folder="static", static_url_path="")
-APP_VERSION = "2026.10.31-ux3"
+APP_VERSION = "2026.12.10-leadocean"
 app.config["SECRET_KEY"] = os.getenv("SECRET_KEY") or os.urandom(32)
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024  # 16 MB CSV cap
+app.config["PERMANENT_SESSION_LIFETIME"] = auth.SESSION_LIFETIME
+# HTTPS ke peeche (Caddy/nginx) cookie sirf https par jaaye
+app.config["SESSION_COOKIE_SECURE"] = os.getenv("COOKIE_SECURE", os.getenv("TRUST_PROXY", "0")) == "1"
 if os.getenv("TRUST_PROXY") == "1":
-    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+app.register_blueprint(auth.bp)
 
 # lp.db() reads-then-inserts quota rows; concurrent requests would race on a
 # fresh database. Deploy with ONE gunicorn worker + threads.
@@ -68,8 +77,8 @@ CREATE TABLE IF NOT EXISTS schedules (
     sheet_id TEXT, enabled INTEGER, last_run TEXT, last_job_id TEXT);
 """
 
-KEY_ENVS = ["REOON_API_KEY", "HUNTER_API_KEY", "PROSPEO_API_KEY", "APOLLO_API_KEY"]
-PUBLIC_PATHS = {"/login", "/api/login", "/healthz", "/style.css"}
+KEY_ENVS = ["LEADOCEAN_API_KEY", "REOON_API_KEY", "APOLLO_API_KEY", "PROSPEO_API_KEY", "HUNTER_API_KEY"]
+PUBLIC_PATHS = {"/login", "/api/login", "/healthz", "/style.css"} | auth.PUBLIC_PATHS
 PIPELINE_VALUES = {"", "contacted", "replied", "interested", "closed"}
 LOGIN_MAX_FAILS = 5
 LOGIN_LOCKOUT_SECONDS = 900
@@ -85,12 +94,8 @@ def db():
     return conn
 
 
-def auth_enabled():
-    return bool(os.getenv("APP_PASSWORD"))
-
-
-def is_authed():
-    return not auth_enabled() or session.get("auth") is True
+auth_enabled = auth.auth_enabled
+is_authed = auth.is_authed
 
 
 def _bearer_token_ok():
@@ -134,14 +139,20 @@ def clean_domain(d):
 
 
 def pattern_enabled():
-    return os.getenv("PATTERN_GUESS", "1") == "1"
+    # Guesses ko verify karne ke liye Reoon chahiye
+    return os.getenv("PATTERN_GUESS", "1") == "1" and bool(os.getenv("REOON_API_KEY"))
+
+
+def pattern_first():
+    # Default: providers (LeadOcean) pehle, guess sirf aakhri fallback — Reoon credits bachte hain
+    return os.getenv("PATTERN_FIRST", "0") == "1"
 
 
 def keys_ready():
-    if not os.getenv("REOON_API_KEY"):
-        return "Pehle sidebar mein Reoon key daalo."
+    if not (os.getenv("REOON_API_KEY") or os.getenv("LEADOCEAN_API_KEY")):
+        return "Pehle LeadOcean key daalo (ya Reoon key, verification ke liye)."
     if not pattern_enabled() and not any(os.getenv(env) for _, _, env, _ in lp.PROVIDERS):
-        return "Kam se kam ek finder (Hunter / Prospeo / Apollo) ki key daalo, ya pattern-guess on karo."
+        return "Kam se kam ek finder (LeadOcean / Apollo / Prospeo / Hunter) ki key daalo, ya pattern-guess on karo."
     return None
 
 
@@ -200,22 +211,33 @@ def process_lead(conn, first, last, domain):
     log = io.StringIO()
     email = status = source = None
     fallback = None
+    def guess():
+        nonlocal email, status, source, fallback
+        for g in pattern_guesses(first, last, domain):
+            st = lp.verify(g)
+            print(f"  - pattern: {g} -> {st}")
+            if st in lp.VALID:
+                email, status, source = g, "valid", "pattern"
+                return
+            if st in lp.RISKY and fallback is None:
+                fallback = (g, "risky", "pattern")
+
+    def providers():
+        nonlocal email, status, source, fallback
+        e2, s2, src2 = lp.find_email(conn, first, last, domain)
+        if s2 == "valid":
+            email, status, source = e2, s2, src2
+        elif s2 == "risky" and fallback is None:
+            fallback = (e2, s2, src2)
+
     with contextlib.redirect_stdout(log):
-        if pattern_enabled():
-            for guess in pattern_guesses(first, last, domain):
-                st = lp.verify(guess)
-                print(f"  - pattern: {guess} -> {st}")
-                if st in lp.VALID:
-                    email, status, source = guess, "valid", "pattern"
-                    break
-                if st in lp.RISKY and fallback is None:
-                    fallback = (guess, "risky", "pattern")
-        if email is None:
-            e2, s2, src2 = lp.find_email(conn, first, last, domain)
-            if s2 == "valid":
-                email, status, source = e2, s2, src2
-            elif s2 == "risky" and fallback is None:
-                fallback = (e2, s2, src2)
+        steps = [guess, providers] if pattern_first() else [providers, guess]
+        for step in steps:
+            if step is guess and not pattern_enabled():
+                continue
+            step()
+            if email is not None:
+                break
     if email is None and fallback is not None:
         email, status, source = fallback
     if email is None:
@@ -308,6 +330,7 @@ def _scheduler_loop():
         time.sleep(float(os.getenv("SCHEDULER_INTERVAL", "300")))
         try:
             scheduler_tick()
+            auth.cleanup_codes()
         except Exception:
             pass  # scheduler best-effort hai
 
@@ -319,9 +342,11 @@ def on_job_done(job_id):
         s = conn.execute("SELECT * FROM schedules WHERE last_job_id=?", (job_id,)).fetchone()
     finally:
         conn.close()
-    if s is None or not s["sheet_id"]:
-        return
     job = jobs.get_job(job_id)
+    if job is not None:
+        notify.on_job_done(job)
+    if s is None or not s["sheet_id"] or job is None:
+        return
     rows = [r for r in job["rows"] if r["state"] == "done"]
     if not rows:
         return
@@ -333,6 +358,8 @@ def on_job_done(job_id):
 
 settings_store.load_into_env()
 throttle.wrap_providers()
+lp.ON_EXHAUSTED = notify.on_provider_exhausted
+jobs.ON_PAUSED = notify.on_job_paused
 with DB_LOCK:
     _init_conn = lp.db()
 _init_conn.executescript(EXTRA_SCHEMA)
@@ -369,6 +396,8 @@ def login():
     if not auth_enabled():
         session["auth"] = True
         return jsonify({"ok": True})
+    if not auth.password_enabled():
+        return jsonify({"error": "Password sign-in is off. Use Google or an email code."}), 400
     ip = request.remote_addr or "?"
     with _login_lock:
         count, locked_until = _login_fails.get(ip, (0, 0.0))
@@ -380,7 +409,7 @@ def login():
     if hmac.compare_digest(password.encode(), os.environ["APP_PASSWORD"].encode()):
         with _login_lock:
             _login_fails.pop(ip, None)
-        session["auth"] = True
+        auth.sign_in("", method="password")
         return jsonify({"ok": True})
     with _login_lock:
         # Re-read under the lock: the count read above is stale once other requests from the same
@@ -454,8 +483,18 @@ def get_settings():
             for name, _, _, default in lp.PROVIDERS
         },
         "auth": auth_enabled(),
-        "flags": {"pattern_guess": pattern_enabled(), "push_valid": os.getenv("PUSH_VALID") == "1",
+        "login": {"google": auth.google_enabled(), "email": auth.email_login_enabled(),
+                  "password": auth.password_enabled(), "allowed": auth.allowed_list()},
+        "provider_order": lp.provider_order(),
+        "flags": {"pattern_guess": os.getenv("PATTERN_GUESS", "1") == "1",
+                  "pattern_first": pattern_first(),
+                  "leadocean_reverify": os.getenv("LEADOCEAN_REVERIFY", "0") == "1",
+                  "push_valid": os.getenv("PUSH_VALID") == "1",
                   "push_only_valid": os.getenv("PUSH_ONLY_VALID", "1") != "0"},
+        "notify": {"key_set": bool(os.getenv("RESEND_API_KEY", "").strip()),
+                   "from": os.getenv("RESEND_FROM", ""),
+                   "to": os.getenv("NOTIFY_EMAIL", ""),
+                   "events": [e for e in notify.ALL_EVENTS if notify.event_enabled(e)]},
         "webhook_set": bool(os.getenv("WEBHOOK_URL", "").strip()),
         "outreach": {
             "provider": os.getenv("OUTREACH_PROVIDER", "instantly"),
@@ -487,7 +526,46 @@ def save_settings():
                 return jsonify({"error": f"{name} limit ek number hona chahiye."}), 400
             os.environ[limit_env] = str(n)
             persisted[limit_env] = str(n)
+    if "provider_order" in body:
+        order = body["provider_order"]
+        if isinstance(order, str):
+            order = order.split(",")
+        known = {p[0] for p in lp.PROVIDERS}
+        names = [str(x).strip().lower() for x in order if str(x).strip()]
+        bad = [n for n in names if n not in known]
+        if bad:
+            return jsonify({"error": f"Unknown provider: {', '.join(bad)}. Use: {', '.join(sorted(known))}."}), 400
+        val = ",".join(dict.fromkeys(names))
+        os.environ["PROVIDER_ORDER"] = val
+        persisted["PROVIDER_ORDER"] = val
+    nc = body.get("notify", {})
+    if "api_key" in nc:
+        val = str(nc["api_key"]).strip()
+        if val and not val.startswith("re_"):
+            return jsonify({"error": "Resend API key re_ se shuru hoti hai."}), 400
+        if val:
+            os.environ["RESEND_API_KEY"] = val
+        else:
+            os.environ.pop("RESEND_API_KEY", None)
+        persisted["RESEND_API_KEY"] = val
+    if "from" in nc:
+        val = str(nc["from"]).strip()
+        if val and "@" not in val:
+            return jsonify({"error": "From address mein email hona chahiye, e.g. LeadFinder <alerts@yourdomain.com>."}), 400
+        os.environ["RESEND_FROM"] = val
+        persisted["RESEND_FROM"] = val
+    if "to" in nc:
+        val = ",".join(x.strip() for x in str(nc["to"]).split(",") if x.strip())
+        if any("@" not in x for x in val.split(",") if x):
+            return jsonify({"error": "Alert emails comma se alag valid addresses hone chahiye."}), 400
+        os.environ["NOTIFY_EMAIL"] = val
+        persisted["NOTIFY_EMAIL"] = val
+    if "events" in nc:
+        val = ",".join(e for e in nc["events"] if e in notify.ALL_EVENTS)
+        os.environ["NOTIFY_EVENTS"] = val
+        persisted["NOTIFY_EVENTS"] = val
     for flag, env in [("pattern_guess", "PATTERN_GUESS"), ("push_valid", "PUSH_VALID"),
+                      ("pattern_first", "PATTERN_FIRST"), ("leadocean_reverify", "LEADOCEAN_REVERIFY"),
                       ("push_only_valid", "PUSH_ONLY_VALID")]:
         if flag in body.get("flags", {}):
             val = "1" if body["flags"][flag] else "0"
@@ -541,10 +619,10 @@ def find_one():
     if linkedin_url:
         if not linkedin_url.startswith(("http://", "https://")):
             return jsonify({"error": "LinkedIn URL http(s):// se shuru hona chahiye."}), 400
-        if not os.getenv("REOON_API_KEY"):
+        if not any(os.getenv(env) for env in linkedin.LOOKUP_KEYS):
+            return jsonify({"error": "LinkedIn lookup ke liye LeadOcean, Apollo ya Prospeo key chahiye."}), 400
+        if not (os.getenv("REOON_API_KEY") or os.getenv("LEADOCEAN_API_KEY")):
             return jsonify({"error": "Reoon key set nahi hai."}), 400
-        if not (os.getenv("PROSPEO_API_KEY") or os.getenv("APOLLO_API_KEY")):
-            return jsonify({"error": "LinkedIn lookup ke liye Prospeo ya Apollo key chahiye."}), 400
         conn = db()
         try:
             person, status, source, logs = linkedin.find_by_linkedin(conn, linkedin_url)
@@ -845,13 +923,51 @@ def quota():
     conn = db()
     try:
         rows = [dict(r) for r in conn.execute("SELECT provider, used, monthly_limit, resets_on FROM quotas")]
+        for r in rows:
+            pause = lp.paused_until(conn, r["provider"])
+            r["paused_until"] = pause[0].isoformat() if pause else None
+            r["paused_reason"] = pause[1] if pause else ""
     finally:
         conn.close()
+    order = lp.provider_order()
+    rows.sort(key=lambda r: order.index(r["provider"]) if r["provider"] in order else 99)
     for r in rows:
-        r["remaining"] = r["monthly_limit"] - r["used"]
-        r["exhausted"] = r["remaining"] <= 0
+        r["remaining"] = max(0, r["monthly_limit"] - r["used"])
+        r["configured"] = bool(os.getenv(f"{r['provider'].upper()}_API_KEY"))
+        r["exhausted"] = r["remaining"] <= 0 or bool(r["paused_until"])
         r["low"] = r["remaining"] <= max(2, r["monthly_limit"] // 10)
     return jsonify(rows)
+
+
+@app.get("/api/leadocean/account")
+def leadocean_account():
+    """LeadOcean ka asli plan/usage (free endpoint) — local counter se compare karo."""
+    if not os.getenv("LEADOCEAN_API_KEY"):
+        return jsonify({"error": "LeadOcean key set nahi hai."}), 400
+    try:
+        r = requests.get(lp.LEADOCEAN_BASE + "/v1/account",
+                         headers={"x-api-key": os.environ["LEADOCEAN_API_KEY"]}, timeout=15)
+        body = r.json()
+    except (requests.RequestException, ValueError) as exc:
+        return jsonify({"error": f"LeadOcean tak nahi pahunch paaye: {exc}"}), 502
+    if not r.ok or body.get("success") is False:
+        msg = (body.get("error") or {}).get("message") if isinstance(body.get("error"), dict) else body.get("error")
+        return jsonify({"error": f"LeadOcean: HTTP {r.status_code} {msg or ''}".strip()}), 502
+    return jsonify({"account": body.get("data", body),
+                    "quota_state": r.headers.get("X-Quota-State", ""),
+                    "quota_reset": r.headers.get("X-Quota-Reset", "")})
+
+
+@app.post("/api/notify/test")
+def notify_test():
+    to = notify.recipients() or ([session["email"]] if session.get("email") else [])
+    if not to:
+        return jsonify({"error": "Alert email (NOTIFY_EMAIL) set karo."}), 400
+    ok, info = notify.send_email(to, "LeadFinder test alert",
+                                 "Resend is connected. Alerts will arrive at this address.",
+                                 notify._wrap("Test alert", ["Resend is connected.",
+                                                             "Alerts will arrive at this address."]))
+    return jsonify({"ok": ok, "info": info, **({} if ok else {"error": info})}), (200 if ok else 400)
 
 
 @app.get("/api/stats")

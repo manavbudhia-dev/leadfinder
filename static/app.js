@@ -6,21 +6,67 @@ const STATUS_LABEL = {
   not_found: "❌ Not found",
 };
 const STATUS_COLORS = { valid: "#22c55e", risky: "#f59e0b", not_found: "#ef4444" };
-const KEY_ENVS = ["REOON_API_KEY", "HUNTER_API_KEY", "PROSPEO_API_KEY", "APOLLO_API_KEY"];
-const PROVIDERS = ["hunter", "prospeo", "apollo"];
+const KEY_ENVS = ["LEADOCEAN_API_KEY", "REOON_API_KEY", "HUNTER_API_KEY", "PROSPEO_API_KEY", "APOLLO_API_KEY"];
+const PROVIDERS = ["leadocean", "apollo", "prospeo", "hunter"];
+const PNAME = { leadocean: "LeadOcean", apollo: "Apollo", prospeo: "Prospeo", hunter: "Hunter", pattern: "Pattern" };
+const pname = (p) => PNAME[p] || cap(p);
 
 let csvFile = null;
 let currentJobId = null;
 let jobTimer = null;
 let currentJob = null;
 
+const TOAST_MSGS = new Set(["settings-msg", "oc-msg", "rs-msg", "sch-msg", "hist-msg", "wh-msg"]);
 function setMsg(el, text, kind) {
+  if (!el) return;
+  if (kind === "ok" && text && TOAST_MSGS.has(el.id)) { el.textContent = ""; el.className = "msg"; toast(text); return; }
   el.textContent = text || "";
   el.className = "msg" + (kind ? " " + kind : "");
+  if (text) { el.classList.remove("in-anim"); void el.offsetWidth; el.classList.add("in-anim"); }
+}
+
+// ---------- micro-interactions ----------
+const reduceMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+function toast(text, kind = "ok") {
+  let box = $("toasts");
+  if (!box) { box = document.createElement("div"); box.id = "toasts"; box.setAttribute("role", "status"); document.body.appendChild(box); }
+  const t = document.createElement("div");
+  t.className = "toast " + kind;
+  t.innerHTML = `<svg class="i" viewBox="0 0 24 24"><use href="#i-${kind === "ok" ? "check" : "x"}"/></svg><span></span>`;
+  t.querySelector("span").textContent = text;
+  box.appendChild(t);
+  setTimeout(() => { t.classList.add("out"); setTimeout(() => t.remove(), 260); }, 2600);
+}
+// The button you just clicked shows a spinner while its request runs.
+let lastBtn = null, lastBtnAt = 0, inflight = 0;
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("button.btn, .btn[type=submit]");
+  if (b) { lastBtn = b; lastBtnAt = performance.now(); }
+}, true);
+function markBusy() {
+  const b = lastBtn && performance.now() - lastBtnAt < 120 ? lastBtn : null;
+  if (!b) return () => {};
+  b.classList.add("busy"); b.setAttribute("aria-busy", "true");
+  return () => { b.classList.remove("busy"); b.removeAttribute("aria-busy"); };
+}
+function countUp(el, to) {
+  if (!el) return;
+  const from = +el.dataset.n || 0; el.dataset.n = to;
+  if (reduceMotion() || from === to) { el.textContent = to; return; }
+  const t0 = performance.now(), d = 600;
+  const step = (t) => { const k = Math.min(1, (t - t0) / d), e = 1 - Math.pow(1 - k, 3); el.textContent = Math.round(from + (to - from) * e); if (k < 1) requestAnimationFrame(step); };
+  requestAnimationFrame(step);
+}
+function copyText(btn, text) {
+  (navigator.clipboard ? navigator.clipboard.writeText(text) : Promise.reject()).catch(() => {});
+  btn.classList.add("copied");
+  setTimeout(() => btn.classList.remove("copied"), 1400);
 }
 
 async function api(path, opts) {
-  const res = await fetch(path, opts);
+  const done = opts && opts.method && opts.method !== "GET" ? markBusy() : () => {};
+  let res;
+  try { res = await fetch(path, opts); } finally { done(); }
   if (res.status === 401) {
     location.href = "/login";
     throw new Error("Login zaruri hai.");
@@ -98,9 +144,21 @@ async function loadSettings() {
     input.value = "";
     input.placeholder = s.keys[env] ? "•••••• saved. Type to replace." : "Not set";
   });
-  PROVIDERS.forEach((p) => { $("lim-" + p).value = s.limits[p]; });
+  PROVIDERS.forEach((p) => { if ($("lim-" + p)) $("lim-" + p).value = s.limits[p]; });
   paintSettings(s);
   $("flag-pattern").checked = s.flags.pattern_guess;
+  $("flag-pattern-first").checked = s.flags.pattern_first;
+  $("flag-lo-reverify").checked = s.flags.leadocean_reverify;
+  $("provider-order").value = (s.provider_order || []).join(",");
+  $("rs-key").value = "";
+  $("rs-key").placeholder = s.notify.key_set ? "•••••• saved. Type to replace." : "re_...";
+  $("rs-from").value = s.notify.from || "";
+  $("rs-to").value = s.notify.to || "";
+  document.querySelectorAll(".rs-ev").forEach((cb) => { cb.checked = s.notify.events.includes(cb.value); });
+  const L = s.login || {}, ways = [L.google && "Google", L.email && "email code", L.password && "password"].filter(Boolean);
+  $("login-status").textContent = ways.length
+    ? `Sign-in: ${ways.join(", ")}. Allowed: ${(L.allowed || []).join(", ") || "nobody yet — set ALLOWED_EMAILS"}. (Server settings: GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, ALLOWED_EMAILS.)`
+    : "Sign-in is off. Set GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and ALLOWED_EMAILS on the server (email codes also work once Resend is set).";
   $("flag-push").checked = s.flags.push_valid;
   $("webhook-url").value = "";
   $("webhook-url").placeholder = s.webhook_set ? "•••••• saved" : "https://hooks.zapier.com/...";
@@ -114,11 +172,16 @@ $("save-settings").addEventListener("click", async () => {
     if (v || $("key-" + env).placeholder === "Not set") keys[env] = v;
   });
   const limits = {};
-  PROVIDERS.forEach((p) => { limits[p] = $("lim-" + p).value; });
+  PROVIDERS.forEach((p) => { if ($("lim-" + p)) limits[p] = $("lim-" + p).value; });
   const payload = {
     keys, limits,
-    flags: { pattern_guess: $("flag-pattern").checked, push_valid: $("flag-push").checked },
+    provider_order: $("provider-order").value.trim() || PROVIDERS.join(","),
+    flags: { pattern_guess: $("flag-pattern").checked, push_valid: $("flag-push").checked,
+             pattern_first: $("flag-pattern-first").checked, leadocean_reverify: $("flag-lo-reverify").checked },
+    notify: { from: $("rs-from").value.trim(), to: $("rs-to").value.trim(),
+              events: [...document.querySelectorAll(".rs-ev")].filter((c) => c.checked).map((c) => c.value) },
   };
+  if ($("rs-key").value.trim()) payload.notify.api_key = $("rs-key").value.trim();
   if ($("webhook-url").value.trim() || $("webhook-url").placeholder === "https://hooks.zapier.com/...") {
     payload.webhook_url = $("webhook-url").value.trim();
   }
@@ -144,6 +207,7 @@ document.querySelectorAll(".tab").forEach((btn) => {
     document.body.dataset.tab = btn.dataset.tab;
     document.querySelectorAll(".panel").forEach((p) =>
       p.classList.toggle("active", p.id === "tab-" + btn.dataset.tab));
+    moveNavPill();
     if (btn.dataset.tab === "single") loadRecent();
     if (btn.dataset.tab === "dash") loadDashboard();
     if (btn.dataset.tab === "csv") loadJobsList();
@@ -151,6 +215,17 @@ document.querySelectorAll(".tab").forEach((btn) => {
     if (btn.dataset.goto) setTimeout(() => $(btn.dataset.goto).scrollIntoView({ behavior: "smooth" }), 150);
   });
 });
+
+function moveNavPill() {
+  const nav = document.querySelector("nav.m"), act = nav && nav.querySelector("button.active");
+  if (!act) return;
+  let pill = nav.querySelector(".pill-k");
+  if (!pill) { pill = document.createElement("span"); pill.className = "pill-k"; nav.prepend(pill); }
+  pill.style.transform = `translate(${act.offsetLeft}px, ${act.offsetTop}px)`;
+  pill.style.width = act.offsetWidth + "px"; pill.style.height = act.offsetHeight + "px";
+}
+window.addEventListener("resize", moveNavPill);
+requestAnimationFrame(moveNavPill);
 
 function openTab(name) {
   document.querySelector(`[data-tab=${name}]`).click();
@@ -164,12 +239,14 @@ async function loadAlerts() {
     const box = $("quota-alerts");
     box.innerHTML = "";
     quota.forEach((q) => {
-      if (!q.exhausted && !q.low) return;
+      if (!q.configured || (!q.exhausted && !q.low)) return;
       const div = document.createElement("div");
       div.className = "alert " + (q.exhausted ? "err" : "warn");
-      div.textContent = q.exhausted
-        ? `${cap(q.provider)} credits are used up (${q.used}/${q.monthly_limit}). Resets ${q.resets_on}.`
-        : `${cap(q.provider)} credits are running low: ${q.remaining} left (${q.used}/${q.monthly_limit}).`;
+      div.textContent = q.paused_until
+        ? `${pname(q.provider)} is paused until ${new Date(q.paused_until).toLocaleString()} (${q.paused_reason || "limit reached"}). Using the next source meanwhile.`
+        : q.exhausted
+        ? `${pname(q.provider)} credits are used up (${q.used}/${q.monthly_limit}). Resets ${q.resets_on}. Using the next source meanwhile.`
+        : `${pname(q.provider)} credits are running low: ${q.remaining} left (${q.used}/${q.monthly_limit}).`;
       box.appendChild(div);
     });
   } catch (e) { /* alerts are best-effort */ }
@@ -177,35 +254,74 @@ async function loadAlerts() {
 }
 
 // ---------- single lead ----------
-$("find-btn").addEventListener("click", async () => {
-  const payload = {
-    first_name: $("first").value,
-    last_name: $("last").value,
-    domain: $("domain").value,
-    linkedin_url: $("linkedin").value.trim(),
-  };
-  const btn = $("find-btn");
-  btn.disabled = true;
-  setMsg($("single-msg"), "Dhundh raha hoon aur verify kar raha hoon...", "warn");
-  $("single-result").classList.add("hidden");
+let findMode = "name";
+document.querySelectorAll(".seg-b").forEach((b) => b.addEventListener("click", () => {
+  findMode = b.dataset.mode;
+  document.querySelectorAll(".seg-b").forEach((x) => { x.classList.toggle("on", x === b); x.setAttribute("aria-selected", String(x === b)); });
+  document.querySelector(".seg").dataset.mode = findMode;
+  document.querySelectorAll(".m-name").forEach((el) => { el.hidden = findMode !== "name"; });
+  document.querySelector(".m-li").hidden = findMode !== "li";
+  setMsg($("single-msg"), "");
+  (findMode === "name" ? $("first") : $("linkedin")).focus();
+}));
+
+const RES_TEXT = {
+  valid: ["Verified", "Safe to email."],
+  risky: ["Needs a check", "The mailbox exists on a catch-all domain or could not be confirmed."],
+  not_found: ["No email found", "None of your sources had this person. Check the spelling or the company website."],
+};
+function renderResult(r, who) {
+  const card = $("single-result"), st = r.email ? r.status : "not_found", [title, sub] = RES_TEXT[st] || RES_TEXT.not_found;
+  const seal = st === "valid"
+    ? '<svg class="seal" viewBox="0 0 40 40" aria-hidden="true"><circle cx="20" cy="20" r="17"/><path d="m12.5 20.5 5 5 10-11"/></svg>'
+    : st === "risky"
+    ? '<svg class="seal" viewBox="0 0 40 40" aria-hidden="true"><circle cx="20" cy="20" r="17"/><path d="M20 12v10M20 27.5v.5"/></svg>'
+    : '<svg class="seal" viewBox="0 0 40 40" aria-hidden="true"><circle cx="20" cy="20" r="17"/><path d="m15 15 10 10M25 15 15 25"/></svg>';
+  card.className = "res " + st;
+  card.innerHTML = `${seal}<div class="rb"><div class="rt">${esc(title)}${r.source ? `<span class="src">${PVH(r.source) || ""}${esc(pname(r.source))}</span>` : ""}</div>
+    ${r.email ? `<div class="re"><span class="em">${esc(r.email)}</span><button type="button" class="cp-b big" aria-label="Copy email"><svg class="i a" viewBox="0 0 24 24"><use href="#i-copy"/></svg><svg class="i b" viewBox="0 0 24 24"><use href="#i-check"/></svg><span class="tip">Copied</span></button></div>` : ""}
+    <div class="rs">${esc(who ? who + ". " : "")}${esc(sub)}</div></div>`;
+  const cp = card.querySelector(".cp-b");
+  if (cp) cp.addEventListener("click", () => copyText(cp, r.email));
+}
+function shake(el) {
+  if (!el) return;
+  el.classList.remove("shake"); void el.offsetWidth; el.classList.add("shake");
+  el.addEventListener("animationend", () => el.classList.remove("shake"), { once: true });
+}
+
+$("find-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const payload = findMode === "li"
+    ? { linkedin_url: $("linkedin").value.trim() }
+    : { first_name: $("first").value.trim(), last_name: $("last").value.trim(), domain: $("domain").value.trim() };
+  const empty = (findMode === "li" ? ["linkedin"] : ["first", "last", "domain"]).filter((id) => !$(id).value.trim());
+  if (empty.length) {
+    empty.forEach((id) => { const box = $(id).closest(".in"); box.classList.add("bad"); shake(box); $(id).addEventListener("input", () => box.classList.remove("bad"), { once: true }); });
+    $(empty[0]).focus();
+    setMsg($("single-msg"), findMode === "li" ? "Paste a LinkedIn profile URL." : "Fill in first name, last name and company website.", "err");
+    return;
+  }
+  const btn = $("find-btn"), label = btn.querySelector("span");
+  btn.disabled = true; btn.classList.add("busy"); label.textContent = "Searching";
+  setMsg($("single-msg"), "");
+  const card = $("single-result");
+  card.className = "res loading";
+  card.innerHTML = '<span class="sk c"></span><div class="rb"><span class="sk w1"></span><span class="sk w2"></span></div>';
   $("single-log-wrap").classList.add("hidden");
   try {
     const r = await postJson("/api/find", payload);
-    setMsg($("single-msg"), "");
-    const card = $("single-result");
-    card.className = "card " + r.status;
-    card.textContent = r.email
-      ? `${STATUS_LABEL[r.status]}: ${r.email} (source: ${r.source})`
-      : STATUS_LABEL.not_found;
-    card.classList.remove("hidden");
+    const who = r.first_name ? `${r.first_name} ${r.last_name || ""}`.trim() : (findMode === "name" ? `${payload.first_name} ${payload.last_name}` : "");
+    renderResult(r, who);
     $("single-log").textContent = r.log || "-";
     $("single-log-wrap").classList.remove("hidden");
     loadAlerts();
-    loadRecent();
-  } catch (e) {
-    setMsg($("single-msg"), e.message, "err");
+    loadRecent().then(() => { const row = document.querySelector("#rl-table tr:nth-child(2)"); if (row && r.email) row.classList.add("flash"); });
+  } catch (err) {
+    card.className = "res hidden";
+    setMsg($("single-msg"), err.message, "err");
   } finally {
-    btn.disabled = false;
+    btn.disabled = false; btn.classList.remove("busy"); label.textContent = "Find email";
   }
 });
 
@@ -463,7 +579,7 @@ async function loadJobsList() {
 
 // ---------- dashboard ----------
 const esc = (v) => String(v == null ? "" : v).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
-const PVH = (p) => p === "hunter" ? '<span class="pv hu"><svg viewBox="0 0 24 24"><use href="#i-hu"/></svg></span>'
+const PVH = (p) => p === "leadocean" ? '<span class="pv lo">O</span>' : p === "hunter" ? '<span class="pv hu"><svg viewBox="0 0 24 24"><use href="#i-hu"/></svg></span>'
   : p === "apollo" ? '<span class="pv ap"><svg viewBox="0 0 24 24"><use href="#i-ap"/></svg></span>'
   : p === "prospeo" ? '<span class="pv pr">P</span>' : "";
 const cap = (p) => p.charAt(0).toUpperCase() + p.slice(1);
@@ -479,10 +595,10 @@ const rangeDays = () => { const n = +$("rng").value || 30, out = []; for (let i 
 let dashCache = null;
 
 function drawQuota(rows) {
-  const max = niceMax(Math.max(1, ...rows.map((q) => q.monthly_limit))), H = 136, bw = 90;
+  const max = niceMax(Math.max(1, ...rows.map((q) => q.monthly_limit))), H = 136, step = 340 / Math.max(1, rows.length), bw = Math.min(90, step * 0.75);
   $("chart-quota").innerHTML = `<svg viewBox="0 0 520 190">${grid(400, H, max, 40)}${rows.map((q, i) => {
-    const x = 64 + i * 112, th = q.monthly_limit / max * H, uh = Math.min(q.used, q.monthly_limit) / max * H;
-    return `<rect x="${x}" y="${10 + H - th}" width="${bw}" height="${th}" fill="#2a2f78"/><rect x="${x}" y="${10 + H - uh}" width="${bw}" height="${uh}" fill="#7c5cff"/><text x="${x + 20}" y="178" fill="#cfd5f5" font-size="12">${cap(q.provider)}</text>`; }).join("")}
+    const x = 56 + i * step, th = q.monthly_limit / max * H, uh = Math.min(q.used, q.monthly_limit) / max * H;
+    return `<rect x="${x}" y="${10 + H - th}" width="${bw}" height="${th}" fill="#2a2f78"/><rect x="${x}" y="${10 + H - uh}" width="${bw}" height="${uh}" fill="#7c5cff"/><text x="${x + bw / 2}" y="178" fill="#cfd5f5" font-size="12" text-anchor="middle">${pname(q.provider)}</text>`; }).join("")}
     <g font-size="12" fill="#cfd5f5"><rect x="420" y="40" width="11" height="11" fill="#2a2f78"/><text x="438" y="50">Remaining</text><rect x="420" y="62" width="11" height="11" fill="#7c5cff"/><text x="438" y="72">Used</text></g></svg>`;
 }
 function drawStatus(stats) {
@@ -504,8 +620,8 @@ function renderQuotaTable(quota) {
   const rows = quota.filter((q) => PROVIDERS.includes(q.provider));
   $("quota-table").innerHTML = `<div class="tw"><table><tr><th>Provider</th><th>Used</th><th>Monthly Limit</th><th>Remaining</th><th>Usage %</th><th>Resets On</th><th>Status</th></tr>${rows.map((q) => {
     const pct = q.monthly_limit ? Math.round(q.used / q.monthly_limit * 100) : 0, col = q.exhausted ? "#ef4444" : q.low ? "#f59e0b" : "#22c55e";
-    const st = q.exhausted ? ["fl", "Exhausted"] : q.low ? ["p", "Low"] : ["a", "Active"];
-    return `<tr><td><div class="nmc">${PVH(q.provider)}${cap(q.provider)}</div></td><td>${q.used}</td><td>${q.monthly_limit}</td><td>${q.remaining}</td><td><div style="display:flex;gap:12px;align-items:center"><b>${pct}%</b><div class="bar" style="width:160px;margin:0"><i style="width:${Math.min(100, pct)}%;background:${col}"></i></div></div></td><td>${esc(q.resets_on)}</td><td><span class="st ${st[0]}">● ${st[1]}</span></td></tr>`; }).join("")}</table></div>`;
+    const st = !q.configured ? ["p", "No key"] : q.paused_until ? ["fl", "Paused"] : q.exhausted ? ["fl", "Exhausted"] : q.low ? ["p", "Low"] : ["a", "Active"];
+    return `<tr><td><div class="nmc">${PVH(q.provider)}${pname(q.provider)}</div></td><td>${q.used}</td><td>${q.monthly_limit}</td><td>${q.remaining}</td><td><div style="display:flex;gap:12px;align-items:center"><b>${pct}%</b><div class="bar" style="width:160px;margin:0"><i style="width:${Math.min(100, pct)}%;background:${col}"></i></div></div></td><td>${esc(q.paused_until ? new Date(q.paused_until).toLocaleString() : q.resets_on)}</td><td><span class="st ${st[0]}">● ${st[1]}</span></td></tr>`; }).join("")}</table></div>`;
 }
 function drawDashboard() {
   if (!dashCache) return;
@@ -767,7 +883,7 @@ loadSettings().catch((e) => setMsg($("settings-msg"), e.message, "err"));
 loadAlerts();
 
 // ---------- new design helpers ----------
-const LIM_COLORS = { hunter: "#2f6bff", prospeo: "#a855f7", apollo: "#22c55e" };
+const LIM_COLORS = { leadocean: "#14b8a6", hunter: "#2f6bff", prospeo: "#a855f7", apollo: "#22c55e" };
 function paintQuota(quota) {
   let days = null;
   quota.forEach((q) => {
@@ -782,30 +898,27 @@ function paintSettings(s) {
   PROVIDERS.forEach((p) => {
     const on = !!s.keys[p.toUpperCase() + "_API_KEY"];
     if (on) active++;
-    $("rk-" + p).innerHTML = `<i class="dt${on ? "" : " off"}"></i>${on ? "Configured" : "Not set"}`;
-    $("cs-" + p).innerHTML = `<i class="dt${on ? "" : " off"}"></i>${on ? "Connected" : "Not set"}`;
-    $("rl-" + p).textContent = `${s.limits[p]} / month`;
+    const set = (id, html) => { const el = $(id); if (el) el.innerHTML = html; };
+    set("rk-" + p, `<i class="dt${on ? "" : " off"}"></i>${on ? "Configured" : "Not set"}`);
+    set("cs-" + p, `<i class="dt${on ? "" : " off"}"></i>${on ? "Connected" : "Not set"}`);
+    if ($("rl-" + p)) $("rl-" + p).textContent = `${s.limits[p]} / month`;
   });
   PROVIDERS.forEach((p) => { const on = !!s.keys[p.toUpperCase() + "_API_KEY"]; document.querySelectorAll(`[data-sp="${p}"]`).forEach((e) => e.classList.toggle("off", !on)); });
-  $("a-toggle").classList.toggle("off", !s.flags.push_valid);
-  $("a-valid").checked = s.flags.push_only_valid;
-  $("a-webhook").value = "";
-  $("a-webhook").placeholder = s.webhook_set ? "•••••• (set)" : "https://hooks.zapier.com/...";
   $("src-active").textContent = `${active} source${active === 1 ? "" : "s"} active`;
   $("st-src").textContent = active;
 }
 function paintStats(quota, stats) {
   const sc = stats.status_counts || {}, pc = stats.pipeline_counts || {};
   const total = Object.values(sc).reduce((a, b) => a + b, 0), valid = sc.valid || 0;
-  const rows = quota.filter((q) => PROVIDERS.includes(q.provider));
+  const rows = quota.filter((q) => PROVIDERS.includes(q.provider) && q.configured);
   const used = rows.reduce((a, q) => a + q.used, 0), lim = rows.reduce((a, q) => a + q.monthly_limit, 0);
-  $("st-total").textContent = total; $("st-valid").textContent = valid;
+  countUp($("st-total"), total); countUp($("st-valid"), valid);
   $("st-rate").textContent = `${total ? Math.round((valid / total) * 100) : 0}% success rate`;
-  $("st-used").textContent = used; $("st-lim").textContent = lim;
+  countUp($("st-used"), used); $("st-lim").textContent = lim;
   $("st-bar").style.width = (lim ? Math.min(100, (used / lim) * 100) : 0) + "%";
-  $("pp-found").textContent = total; $("pp-valid").textContent = valid;
-  $("pp-sent").textContent = ["contacted", "replied", "interested", "closed"].reduce((a, k) => a + (pc[k] || 0), 0);
-  $("pp-replied").textContent = pc.replied || 0;
+  countUp($("pp-found"), total); countUp($("pp-valid"), valid);
+  countUp($("pp-sent"), ["contacted", "replied", "interested", "closed"].reduce((a, k) => a + (pc[k] || 0), 0));
+  countUp($("pp-replied"), pc.replied || 0);
 }
 const dz = $("dropzone");
 ["dragover", "dragenter"].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.add("drag"); }));
@@ -835,7 +948,7 @@ async function loadRecent() {
   try {
     recentRows = (await api("/api/history?q=" + encodeURIComponent($("rl-q").value.trim()))).filter((r) => r.email || r.status);
     const cur = $("rl-src").value, srcs = [...new Set(recentRows.map((r) => r.source).filter(Boolean))];
-    $("rl-src").innerHTML = '<option value="">All Sources</option>' + srcs.map((x) => `<option value="${esc(x)}">${esc(cap(x))}</option>`).join("");
+    $("rl-src").innerHTML = '<option value="">All Sources</option>' + srcs.map((x) => `<option value="${esc(x)}">${esc(pname(x))}</option>`).join("");
     $("rl-src").value = srcs.includes(cur) ? cur : "";
     renderRecent();
   } catch (e) { $("rl-table").innerHTML = `<div class="rl-empty">${esc(e.message)}</div>`; }
@@ -847,12 +960,12 @@ function renderRecent() {
   $("rl-table").innerHTML = `<table><tr><th><input type="checkbox" id="rl-all" aria-label="Select all"></th><th>Name</th><th>Company</th><th>Email</th><th>Source</th><th>Status</th><th>Added</th></tr>${rows.map((r, i) => {
     const nm = `${r.first_name} ${r.last_name}`.trim(), ini = ((r.first_name[0] || "") + (r.last_name[0] || "")).toUpperCase(), st = ST[r.status] || ["fl", r.status];
     const comp = r.domain.split(".")[0];
-    return `<tr><td><input type="checkbox" class="rl-ck" data-i="${i}"></td><td><div class="nmc"><span class="ini" style="background:${AV[(nm.length + i) % AV.length]}">${esc(ini)}</span>${esc(nm)}</div></td><td><div class="co"><span class="cob" style="background:${AV[(comp.length * 3) % AV.length]}">${esc(comp[0] || "?").toUpperCase()}</span>${esc(cap(comp))}</div></td><td>${esc(r.email) || "—"} ${r.email ? `<button type="button" class="cp-b" data-copy="${esc(r.email)}" aria-label="Copy email"><svg class="i" viewBox="0 0 24 24"><use href="#i-copy"/></svg></button>` : ""}</td><td>${r.source ? `<span class="src">${PVH(r.source) || ""}${esc(cap(r.source))}</span>` : ""}</td><td><span class="st ${st[0]}">● ${st[1]}</span></td><td>${esc(rel(r.found_at))}</td></tr>`; }).join("")}</table>`;
+    return `<tr><td><input type="checkbox" class="rl-ck" data-i="${i}"></td><td><div class="nmc"><span class="ini" style="background:${AV[(nm.length + i) % AV.length]}">${esc(ini)}</span>${esc(nm)}</div></td><td><div class="co"><span class="cob" style="background:${AV[(comp.length * 3) % AV.length]}">${esc(comp[0] || "?").toUpperCase()}</span>${esc(cap(comp))}</div></td><td>${esc(r.email) || "—"} ${r.email ? `<button type="button" class="cp-b" data-copy="${esc(r.email)}" aria-label="Copy email"><svg class="i a" viewBox="0 0 24 24"><use href="#i-copy"/></svg><svg class="i b" viewBox="0 0 24 24"><use href="#i-check"/></svg><span class="tip">Copied</span></button>` : ""}</td><td>${r.source ? `<span class="src">${PVH(r.source) || ""}${esc(pname(r.source))}</span>` : ""}</td><td><span class="st ${st[0]}">● ${st[1]}</span></td><td>${esc(rel(r.found_at))}</td></tr>`; }).join("")}</table>`;
   $("rl-table").dataset.shown = JSON.stringify(rows.map((r) => recentRows.indexOf(r)));
 }
 $("rl-table").addEventListener("click", (e) => {
   const b = e.target.closest("[data-copy]");
-  if (b) { navigator.clipboard && navigator.clipboard.writeText(b.dataset.copy); b.style.color = "#4ade80"; setTimeout(() => { b.style.color = ""; }, 900); }
+  if (b) copyText(b, b.dataset.copy);
   if (e.target.id === "rl-all") document.querySelectorAll(".rl-ck").forEach((c) => { c.checked = e.target.checked; });
 });
 $("rl-q").addEventListener("input", () => { clearTimeout(recentTimer); recentTimer = setTimeout(loadRecent, 250); });
@@ -869,21 +982,13 @@ $("rl-export").addEventListener("click", () => {
 async function saveFlag(flags, msgEl) {
   try { await postJson("/api/settings", { flags }); await loadSettings(); } catch (e) { setMsg(msgEl, e.message, "err"); }
 }
-$("a-toggle").addEventListener("click", async () => {
-  const on = $("a-toggle").classList.contains("off");
-  await saveFlag({ push_valid: on }, $("a-msg"));
-  setMsg($("a-msg"), on ? "Auto-push is on." : "Auto-push is off.", "ok");
-});
-$("a-valid").addEventListener("change", () => saveFlag({ push_only_valid: $("a-valid").checked }, $("a-msg")));
-async function saveWebhook() {
-  const v = $("a-webhook").value.trim();
-  if (v) { await postJson("/api/settings", { webhook_url: v }); await loadSettings(); }
-}
-$("a-webhook").addEventListener("change", () => saveWebhook().then(() => setMsg($("a-msg"), "Webhook saved ✅", "ok")).catch((e) => setMsg($("a-msg"), e.message, "err")));
-$("a-test").addEventListener("click", async () => {
-  setMsg($("a-msg"), "Sending test...", "warn");
-  try { await saveWebhook(); const r = await postJson("/api/webhook/test"); setMsg($("a-msg"), `Webhook responded: ${r.info} ✅`, "ok"); }
-  catch (e) { setMsg($("a-msg"), e.message.includes("HTTP") || e.message ? e.message : "Webhook test failed", "err"); }
+$("wh-test").addEventListener("click", async () => {
+  try {
+    const v = $("webhook-url").value.trim();
+    if (v) { await postJson("/api/settings", { webhook_url: v }); await loadSettings(); }
+    const r = await postJson("/api/webhook/test");
+    setMsg($("wh-msg"), `Test sent. Your webhook answered ${r.info}.`, "ok");
+  } catch (e) { setMsg($("wh-msg"), e.message, "err"); }
 });
 
 // ---------- outreach toggle + platform picker ----------
@@ -948,7 +1053,10 @@ function toggleMenu(id, btn) {
 }
 function paintBell() {
   const unread = notifs.filter((n) => !readSet().has(n.id)).length;
+  const prev = +($("bell-n").dataset.n || 0);
+  $("bell-n").dataset.n = unread;
   $("bell-n").textContent = unread > 9 ? "9+" : unread;
+  if (unread > prev) shake($("bell"));
   $("bell-n").classList.toggle("hidden", !unread);
   $("bell").setAttribute("aria-label", unread ? `Notifications, ${unread} unread` : "Notifications");
 }
@@ -963,18 +1071,34 @@ function renderNotifs() {
   }));
 }
 function paintUserMenu() { $("so").hidden = !lfAuth; $("so-note").hidden = lfAuth; }
+let meLoaded = false;
+async function loadMe() {
+  if (meLoaded) return;
+  try {
+    const me = await api("/api/me");
+    meLoaded = true;
+    if (!me.email) return;
+    const nm = me.name || me.email.split("@")[0];
+    const ini = nm.split(/[\s._-]+/).filter(Boolean).slice(0, 2).map((x) => x[0].toUpperCase()).join("") || "U";
+    document.querySelector("#usr .av").textContent = ini;
+    document.querySelector("#usr .un").textContent = nm;
+    $("umenu").querySelector(".mh").innerHTML = `${esc(nm)}<small>${esc(me.email)}${me.method ? " · " + esc(me.method) : ""}</small>`;
+  } catch (e) { /* menu keeps its default */ }
+}
 async function refreshNotifs() {
   const [s, q, jobs] = (await Promise.allSettled([api("/api/settings"), api("/api/quota"), api("/api/jobs")])).map((r) => (r.status === "fulfilled" ? r.value : null));
   const list = [];
   if (s) {
-    lfAuth = !!s.auth; paintUserMenu();
-    if (!s.auth) list.push({ id: "auth-off", lvl: "warn", t: "Sign-in is turned off", d: "Anyone with this link can use the app. Set APP_PASSWORD on your server to require a password." });
-    if (!s.keys.REOON_API_KEY) list.push({ id: "no-reoon", lvl: "warn", t: "Add your Reoon key", d: "Emails can’t be verified until it’s set.", go: "settings" });
-    if (!PROVIDERS.some((p) => s.keys[p.toUpperCase() + "_API_KEY"])) list.push({ id: "no-source", lvl: "ok", t: "No data source connected", d: "Add a Hunter, Prospeo or Apollo key to widen your search.", go: "settings" });
+    lfAuth = !!s.auth; paintUserMenu(); loadMe();
+    if (!s.auth) list.push({ id: "auth-off", lvl: "warn", t: "Sign-in is turned off", d: "Anyone with this link can use the app. Set GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and ALLOWED_EMAILS on your server." });
+    if (!s.keys.LEADOCEAN_API_KEY) list.push({ id: "no-leadocean", lvl: "warn", t: "Add your LeadOcean key", d: "LeadOcean is the main source; others are only backup.", go: "settings" });
+    if (!s.keys.REOON_API_KEY && ["APOLLO", "PROSPEO", "HUNTER"].some((p) => s.keys[p + "_API_KEY"])) list.push({ id: "no-reoon", lvl: "warn", t: "Add your Reoon key", d: "Backup-source emails can’t be verified until it’s set.", go: "settings" });
+    if (!PROVIDERS.some((p) => s.keys[p.toUpperCase() + "_API_KEY"])) list.push({ id: "no-source", lvl: "ok", t: "No data source connected", d: "Add your LeadOcean key (Apollo, Prospeo, Hunter as backup).", go: "settings" });
   }
-  (q || []).forEach((x) => {
-    if (x.exhausted) list.push({ id: `q-${x.provider}-out-${x.resets_on}`, lvl: "err", t: `${cap(x.provider)} credits used up`, d: `${x.used}/${x.monthly_limit} used. Resets ${x.resets_on}.`, go: "settings" });
-    else if (x.low) list.push({ id: `q-${x.provider}-low-${x.resets_on}`, lvl: "warn", t: `${cap(x.provider)} credits running low`, d: `${x.remaining} left of ${x.monthly_limit}.`, go: "settings" });
+  (q || []).filter((x) => x.configured).forEach((x) => {
+    if (x.paused_until) list.push({ id: `q-${x.provider}-pause-${x.paused_until}`, lvl: "err", t: `${pname(x.provider)} paused`, d: `${x.paused_reason || "Limit reached"}. Back ${new Date(x.paused_until).toLocaleString()}; using the next source.`, go: "settings" });
+    else if (x.exhausted) list.push({ id: `q-${x.provider}-out-${x.resets_on}`, lvl: "err", t: `${pname(x.provider)} credits used up`, d: `${x.used}/${x.monthly_limit} used. Resets ${x.resets_on}. Using the next source.`, go: "settings" });
+    else if (x.low) list.push({ id: `q-${x.provider}-low-${x.resets_on}`, lvl: "warn", t: `${pname(x.provider)} credits running low`, d: `${x.remaining} left of ${x.monthly_limit}.`, go: "settings" });
   });
   (jobs || []).slice(0, 5).forEach((x) => {
     const name = x.filename || x.id;
@@ -991,3 +1115,26 @@ $("notif-all").addEventListener("click", () => { const s = readSet(); notifs.for
 $("u-set").addEventListener("click", () => { closeMenus(); openTab("keys"); });
 $("so").addEventListener("click", async () => { try { await fetch("/api/logout", { method: "POST" }); } finally { location.href = "/login"; } });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeMenus(); });
+
+// ---------- Resend + LeadOcean account ----------
+$("rs-test").addEventListener("click", async () => {
+  try {
+    const r = await postJson("/api/notify/test", {});
+    setMsg($("rs-msg"), "Test alert sent (" + r.info + "). Save settings first if you just changed them.", "ok");
+  } catch (e) { setMsg($("rs-msg"), e.message, "err"); }
+});
+$("lo-sync").addEventListener("click", async () => {
+  const out = $("lo-account");
+  setMsg(out, "Checking LeadOcean…");
+  try {
+    const r = await api("/api/leadocean/account");
+    const a = r.account || {}, flat = [];
+    const walk = (o, pre) => Object.entries(o || {}).forEach(([k, v]) => {
+      if (v && typeof v === "object" && !Array.isArray(v)) { if (pre.split(".").length < 2) walk(v, pre + k + "."); }
+      else if (!Array.isArray(v) && /plan|used|remaining|limit|reset|when|status|period/i.test(k)) flat.push(`${pre}${k}: ${v}`);
+    });
+    walk(a, "");
+    if (r.quota_state) flat.unshift(`quota state: ${r.quota_state}` + (r.quota_reset ? ` (resets ${r.quota_reset})` : ""));
+    setMsg(out, "LeadOcean — " + (flat.slice(0, 10).join(" · ") || JSON.stringify(a).slice(0, 300)), "ok");
+  } catch (e) { setMsg(out, e.message, "err"); }
+});

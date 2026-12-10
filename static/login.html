@@ -4,36 +4,119 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Login — LeadFinder</title>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700&display=swap"><link rel="stylesheet" href="style.css?v=2026.10.31-3">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700&display=swap"><link rel="stylesheet" href="style.css?v=2026.12.10-2">
+  <style>
+    [hidden]{display:none!important}
+    .gbtn{display:flex;align-items:center;justify-content:center;gap:10px;height:40px;border-radius:var(--r);background:#fff;color:#1f1f1f;font-weight:600;text-decoration:none;border:1px solid #dadce0}
+    .gbtn:hover{background:#f2f4f8}
+    .gbtn svg{width:18px;height:18px}
+    .or{display:flex;align-items:center;gap:10px;color:var(--mu);font-size:12px}
+    .or::before,.or::after{content:"";flex:1;height:1px;background:var(--bd)}
+    .login-card form{display:flex;flex-direction:column;gap:10px}
+    .login-card input{height:36px}
+    .code{letter-spacing:.4em;text-align:center;font-size:18px}
+    .lnk2{background:none;border:0;color:#aeb9ff;font-size:12px;cursor:pointer;padding:0;align-self:flex-start}
+    .note2{font-size:12px;color:var(--mu);margin:0}
+  </style>
 </head>
 <body>
   <div class="login-wrap">
-    <form id="login-form" class="card login-card">
+    <div class="card login-card">
       <div class="logo"><div class="lg"><svg class="i" viewBox="0 0 24 24" style="fill:#fff;stroke:#fff"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg></div><div><b>LeadFinder</b><small>Find anyone’s professional email</small></div></div>
-      <label class="f" for="password">Password</label>
-      <input type="password" id="password" placeholder="Enter your app password" class="pw" autofocus autocomplete="current-password" required>
-      <button type="submit" class="btn p c">Sign in</button>
+
       <p id="login-msg" class="msg"></p>
-    </form>
+
+      <a id="google" class="gbtn" href="/auth/google" hidden>
+        <svg viewBox="0 0 48 48" aria-hidden="true"><path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9.1 3.6l6.8-6.8C35.8 2.4 30.3 0 24 0 14.6 0 6.6 5.4 2.7 13.3l7.9 6.1C12.5 13.7 17.8 9.5 24 9.5z"/><path fill="#4285F4" d="M46.5 24.5c0-1.6-.1-3.1-.4-4.5H24v9h12.7c-.6 3-2.3 5.5-4.8 7.2l7.7 6c4.5-4.2 6.9-10.3 6.9-17.7z"/><path fill="#FBBC05" d="M10.6 28.6c-.5-1.4-.8-3-.8-4.6s.3-3.2.8-4.6l-7.9-6.1C1 16.6 0 20.2 0 24s1 7.4 2.7 10.7l7.9-6.1z"/><path fill="#34A853" d="M24 48c6.5 0 11.9-2.1 15.9-5.8l-7.7-6c-2.2 1.5-5 2.3-8.2 2.3-6.2 0-11.5-4.2-13.4-9.9l-7.9 6.1C6.6 42.6 14.6 48 24 48z"/></svg>
+        Continue with Google
+      </a>
+
+      <div id="email-box" hidden>
+        <div class="or" id="or-1">or</div>
+        <form id="email-form">
+          <label class="f" for="email">Email me a sign-in code</label>
+          <input type="email" id="email" placeholder="you@company.com" autocomplete="email" required>
+          <button type="submit" class="btn c" id="email-btn">Send code</button>
+        </form>
+        <form id="code-form" hidden>
+          <label class="f" for="code">Enter the 6-digit code we sent to <span id="sent-to"></span></label>
+          <input id="code" class="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required>
+          <button type="submit" class="btn p c">Sign in</button>
+          <button type="button" class="lnk2" id="change-email">Use a different email</button>
+        </form>
+      </div>
+
+      <div id="pw-box" hidden>
+        <div class="or" id="or-2">or</div>
+        <form id="login-form">
+          <label class="f" for="password">Password</label>
+          <input type="password" id="password" placeholder="Enter your app password" class="pw" autocomplete="current-password" required>
+          <button type="submit" class="btn p c">Sign in</button>
+        </form>
+      </div>
+
+      <p id="none" class="note2" hidden>No sign-in method is set up. Set GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET and ALLOWED_EMAILS on the server.</p>
+    </div>
   </div>
   <script>
-    document.getElementById("login-form").addEventListener("submit", async (e) => {
+    const $ = (id) => document.getElementById(id);
+    const msg = $("login-msg");
+    const show = (text, kind) => { msg.textContent = text || ""; msg.className = "msg" + (kind ? " " + kind : ""); };
+    const err = new URLSearchParams(location.search).get("error");
+    if (err) show(err, "err");
+
+    async function post(path, data) {
+      const res = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) });
+      let body = {};
+      try { body = await res.json(); } catch (e) { /* empty */ }
+      if (!res.ok) throw new Error(body.error || "Sign-in failed. Try again.");
+      return body;
+    }
+
+    fetch("/api/auth/config").then((r) => r.json()).then((c) => {
+      if (!c.enabled) { location.href = "/"; return; }
+      $("google").hidden = !c.google;
+      $("email-box").hidden = !c.email;
+      $("pw-box").hidden = !c.password;
+      $("or-1").hidden = !c.google;
+      $("or-2").hidden = !(c.google || c.email);
+      $("none").hidden = c.google || c.email || c.password;
+      if (!c.google && c.email) $("email").focus();
+      if (!c.google && !c.email && c.password) $("password").focus();
+    });
+
+    $("email-form").addEventListener("submit", async (e) => {
       e.preventDefault();
-      const msg = document.getElementById("login-msg");
-      msg.textContent = "";
+      $("email-btn").disabled = true;
       try {
-        const res = await fetch("/api/login", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ password: document.getElementById("password").value }),
-        });
-        const body = await res.json();
-        if (!res.ok) throw new Error(body.error || "Sign-in failed. Try again.");
+        const r = await post("/api/login/email/start", { email: $("email").value.trim() });
+        show(r.message, "ok");
+        $("sent-to").textContent = $("email").value.trim();
+        $("email-form").hidden = true;
+        $("code-form").hidden = false;
+        $("code").focus();
+      } catch (ex) { show(ex.message, "err"); }
+      finally { $("email-btn").disabled = false; }
+    });
+
+    $("code-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        await post("/api/login/email/verify", { email: $("email").value.trim(), code: $("code").value.trim() });
         location.href = "/";
-      } catch (err) {
-        msg.textContent = err.message;
-        msg.className = "msg err";
-      }
+      } catch (ex) { show(ex.message, "err"); $("code").select(); }
+    });
+
+    $("change-email").addEventListener("click", () => {
+      $("code-form").hidden = true; $("email-form").hidden = false; $("code").value = ""; show("");
+    });
+
+    $("login-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        await post("/api/login", { password: $("password").value });
+        location.href = "/";
+      } catch (ex) { show(ex.message, "err"); }
     });
   </script>
 </body>

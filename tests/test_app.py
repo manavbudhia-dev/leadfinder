@@ -51,12 +51,15 @@ class BaseTest(unittest.TestCase):
         reset_db()
         for env in webapp.KEY_ENVS + ["APP_PASSWORD", "WEBHOOK_URL", "PUSH_VALID", "SECRET_KEY",
                                       "OUTREACH_PROVIDER", "OUTREACH_API_KEY", "OUTREACH_CAMPAIGN",
-                                      "GOOGLE_SERVICE_ACCOUNT_JSON"]:
+                                      "GOOGLE_SERVICE_ACCOUNT_JSON", "PROVIDER_ORDER", "PATTERN_FIRST",
+                                      "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "ALLOWED_EMAILS",
+                                      "RESEND_API_KEY", "RESEND_FROM", "NOTIFY_EMAIL", "LEADOCEAN_REVERIFY"]:
             os.environ.pop(env, None)
         os.environ["PATTERN_GUESS"] = "0"
-        for p in ("HUNTER", "PROSPEO", "APOLLO"):
+        for p in ("HUNTER", "PROSPEO", "APOLLO", "LEADOCEAN"):
             os.environ.pop(f"{p}_LIMIT", None)
         webapp._login_fails.clear()
+        webapp.auth._ip_hits.clear()
         self.client = webapp.app.test_client()
 
     def set_fake_keys(self):
@@ -132,6 +135,8 @@ class ApiTest(BaseTest):
     def test_pattern_guess_skips_paid_providers(self):
         self.set_fake_keys()
         os.environ["PATTERN_GUESS"] = "1"
+        os.environ["PATTERN_FIRST"] = "1"
+        self.addCleanup(os.environ.pop, "PATTERN_FIRST", None)
         with mock.patch.object(lp, "verify", return_value="valid") as v, \
              mock.patch.object(lp, "find_email") as finder:
             r = self.client.post("/api/find", json={
@@ -632,6 +637,8 @@ class WaterfallTest(unittest.TestCase):
         os.environ["PROSPEO_API_KEY"] = "fake"
         os.environ["HUNTER_LIMIT"] = "5"
         os.environ["PROSPEO_LIMIT"] = "5"
+        os.environ["PROVIDER_ORDER"] = "hunter,prospeo"
+        self.addCleanup(os.environ.pop, "PROVIDER_ORDER", None)
         self.conn = lp.db()
 
     def tearDown(self):

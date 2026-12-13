@@ -67,3 +67,9 @@ Email or phone is required. The email is checked with Reoon when a key is set (o
 - `POST /api/leads/delete` with `{"leads": [{"first_name", "last_name", "domain"}]}` deletes leads and their stage/tags/notes. The UI waits 5 seconds (Undo) before sending it.
 - Every lead has a **score** (0-100) shown as Hot (70+), Warm (40+) or Cold. It is worked out from the email status, the stage and the inbound tag, unless you set Hot/Warm/Cold yourself or the website chat sends a `score`. `POST /api/leads/meta` takes `score` (`hot`, `warm`, `cold`, `auto` or a number) and changes only the fields you send. `/api/history` accepts `temp=hot|warm|cold` and `limit`.
 - `GET /api/leads/lookup?first=&last=&domain=` says whether a person is already saved; the Find page calls it while you type so you don't spend credits twice.
+
+## Leads from Instagram, WhatsApp and LinkedIn
+
+- **Autopilot (Instagram DMs, comments, WhatsApp):** Automation → *Get leads from your other apps* → **Create Autopilot key**. Paste the key and this app's address into Autopilot's home page → *Send leads to LeadFinder*. Autopilot then posts each new person to `/api/leads/inbound` with `channel` = `instagram` or `whatsapp`, their handle or number, and the message. A person is recognised again by any handle, number or email, so an email they type later joins the same lead.
+- **LinkedIn:** drag the **Save to LeadFinder** button (Automation page) to your bookmarks bar. On a LinkedIn profile, click it: a LeadFinder tab opens to save the person for free, or save and find their email (one credit, `POST /api/leads/find-email`).
+- Extra fields on `/api/leads/inbound`: `channel`, `instagram`, `instagram_id`, `whatsapp`, `linkedin_url`, `headline`, `text`, `stage` (`new` keeps a lead out of *Interested*; a stage never moves backwards). `/api/history` takes `channel=instagram|whatsapp|linkedin|website|finder` and each row lists its `channels` with profile links.

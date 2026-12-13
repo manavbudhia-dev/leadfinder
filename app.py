@@ -25,6 +25,7 @@ import hmac
 import io
 import json
 import os
+import re
 import secrets
 import threading
 import time
@@ -94,7 +95,7 @@ def db():
     global _meta_migrated
     with DB_LOCK:
         conn = lp.db()
-        conn.executescript(EXTRA_SCHEMA)
+        conn.executescript(EXTRA_SCHEMA + CHANNELS_SCHEMA)
         if not _meta_migrated:
             # Older databases have lead_meta without the score column.
             cols = {r[1] for r in conn.execute("PRAGMA table_info(lead_meta)")}
@@ -109,7 +110,7 @@ def db():
 # A lead's score (0-100) is set by hand (Hot / Warm / Cold) or by an inbound
 # source (website chat sends its own score); otherwise it is worked out from
 # what we know: a verified email, how far along the pipeline it is, inbound.
-STATUS_POINTS = {"valid": 40, "phone": 30, "risky": 20}
+STATUS_POINTS = {"valid": 40, "phone": 30, "risky": 20, "social": 15}
 STAGE_POINTS = {"contacted": 10, "interested": 35, "replied": 45}
 TEMP_SCORE = {"hot": 85, "warm": 55, "cold": 20}
 
@@ -818,7 +819,7 @@ def resume_job(job_id):
 
 
 # ------------------------------------------------------------------ history + CRM
-def history_rows(q, status, pipeline="", temp="", limit=0):
+def history_rows(q, status, pipeline="", temp="", limit=0, channel=""):
     sql = ("SELECT l.*, COALESCE(m.pipeline,'') pipeline, COALESCE(m.tags,'') tags, "
            "COALESCE(m.notes,'') notes, m.score score_set FROM leads l LEFT JOIN lead_meta m "
            "ON l.first_name=m.first_name AND l.last_name=m.last_name AND l.domain=m.domain WHERE 1=1")
@@ -829,6 +830,14 @@ def history_rows(q, status, pipeline="", temp="", limit=0):
     if pipeline:
         sql += " AND COALESCE(m.pipeline,'')=?"
         params.append("" if pipeline == "none" else pipeline)
+    if channel == "website":
+        sql += " AND l.source LIKE 'website%'"
+    elif channel == "finder":
+        sql += " AND l.source IN ('leadocean','apollo','prospeo','hunter','pattern','cache','')"
+    elif channel in ("instagram", "whatsapp", "linkedin"):
+        sql += (" AND (l.source=? OR EXISTS (SELECT 1 FROM lead_channels c WHERE c.channel=? AND "
+                "c.first_name=l.first_name AND c.last_name=l.last_name AND c.domain=l.domain))")
+        params += [channel, channel]
     if q:
         sql += (" AND (l.first_name LIKE ? OR l.last_name LIKE ? OR l.domain LIKE ? OR l.email LIKE ? "
                 "OR m.tags LIKE ? OR (l.first_name || ' ' || l.last_name) LIKE ?)")
@@ -837,6 +846,9 @@ def history_rows(q, status, pipeline="", temp="", limit=0):
     conn = db()
     try:
         rows = [add_score(dict(r)) for r in conn.execute(sql, params)]
+        chans = lead_channels(conn)
+        for r in rows:
+            r["channels"] = chans.get((r["first_name"], r["last_name"], r["domain"]), [])
     finally:
         conn.close()
     if temp in TEMP_SCORE:
@@ -857,7 +869,7 @@ def history():
                                 request.args.get("status", "").strip(),
                                 request.args.get("pipeline", "").strip(),
                                 request.args.get("temp", "").strip(),
-                                _int_arg("limit")))
+                                _int_arg("limit"), request.args.get("channel", "").strip()))
 
 
 @app.get("/api/history/export")
@@ -865,7 +877,7 @@ def history_export():
     rows = history_rows(request.args.get("q", "").strip(),
                         request.args.get("status", "").strip(),
                         request.args.get("pipeline", "").strip(),
-                        request.args.get("temp", "").strip())
+                        request.args.get("temp", "").strip(), 0, request.args.get("channel", "").strip())
     out = io.StringIO()
     fields = ["first_name", "last_name", "domain", "email", "status", "source", "found_at",
               "pipeline", "score", "tags", "notes"]
@@ -946,6 +958,7 @@ def delete_leads():
             deleted += conn.execute(
                 "DELETE FROM leads WHERE first_name=? AND last_name=? AND domain=?", key).rowcount
             conn.execute("DELETE FROM lead_meta WHERE first_name=? AND last_name=? AND domain=?", key)
+            conn.execute("DELETE FROM lead_channels WHERE first_name=? AND last_name=? AND domain=?", key)
         conn.commit()
     finally:
         conn.close()
@@ -971,95 +984,259 @@ def lookup_lead():
     return jsonify({"found": True, "lead": dict(row)})
 
 
-INBOUND_EMAIL_RE = __import__("re").compile(r"^[\w.+'-]+@[\w-]+(\.[\w-]+)+$")
+INBOUND_EMAIL_RE = re.compile(r"^[\w.+'-]+@[\w-]+(\.[\w-]+)+$")
+EMAIL_IN_TEXT_RE = re.compile(r"[\w.+'-]+@[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}", re.I)
+CHANNELS = ("instagram", "whatsapp", "linkedin", "website")
+STAGE_ORDER = ["", "contacted", "interested", "replied", "closed"]
+CHANNELS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS lead_channels (
+    channel TEXT, handle TEXT, first_name TEXT, last_name TEXT, domain TEXT,
+    profile_url TEXT, updated_at TEXT, PRIMARY KEY (channel, handle));
+CREATE INDEX IF NOT EXISTS idx_lead_channels_lead ON lead_channels(first_name, last_name, domain);
+"""
 
 
 def _clip(value, n):
     return str(value or "").strip()[:n]
 
 
+def _digits(value):
+    return "".join(ch for ch in str(value or "") if ch.isdigit())
+
+
+def linkedin_handle(url):
+    """'https://www.linkedin.com/in/Priya-S/?x=1' -> 'in/priya-s' (also company/ and sales/lead links)."""
+    m = re.search(r"linkedin\.com/((?:in|company|pub|sales/lead)/[^/?#\s]+)", str(url or ""), re.I)
+    return m.group(1).rstrip("/").lower() if m else ""
+
+
+def profile_url(channel, handle):
+    if channel == "instagram":
+        return "" if handle.startswith("id:") else f"https://www.instagram.com/{handle}/"
+    if channel == "whatsapp":
+        return f"https://wa.me/{handle}"
+    if channel == "linkedin":
+        return f"https://www.linkedin.com/{handle}/"
+    return ""
+
+
+def channel_ids(body, email, phone):
+    """Every identity this request carries: [(channel, handle, profile_url)]."""
+    ids = []
+    ig = _clip(body.get("instagram"), 60).lstrip("@").lower()
+    if ig and re.fullmatch(r"[a-z0-9._]{1,30}", ig):
+        ids.append(("instagram", ig))
+    ig_id = _clip(body.get("instagram_id"), 40)
+    if ig_id and ig_id.isdigit():
+        ids.append(("instagram", "id:" + ig_id))
+    wa = _digits(body.get("whatsapp"))
+    if len(wa) >= 8:
+        ids.append(("whatsapp", wa))
+    li = linkedin_handle(body.get("linkedin_url"))
+    if li:
+        ids.append(("linkedin", li))
+    if phone and len(phone.lstrip("+")) >= 8:
+        ids.append(("phone", _digits(phone)))
+    if email:
+        ids.append(("email", email))
+    return [(c, h, profile_url(c, h)) for c, h in ids]
+
+
+def lead_channels(conn, keys=None):
+    """{lead key: [{channel, handle, url}]} for the given keys (all when None)."""
+    out = {}
+    for r in conn.execute("SELECT * FROM lead_channels WHERE channel NOT IN ('email','phone') AND handle NOT LIKE 'id:%' ORDER BY channel"):
+        k = (r["first_name"], r["last_name"], r["domain"])
+        if keys is None or k in keys:
+            out.setdefault(k, []).append({"channel": r["channel"], "handle": r["handle"], "url": r["profile_url"] or ""})
+    return out
+
+
+def rekey_lead(conn, old, new):
+    """Move a lead (and its stage, notes and channels) to a new (first, last, domain) key.
+    If a lead already sits at the new key the two are merged: the newer email wins, notes are joined."""
+    if old == new:
+        return
+    src = conn.execute("SELECT * FROM leads WHERE first_name=? AND last_name=? AND domain=?", old).fetchone()
+    dst = conn.execute("SELECT * FROM leads WHERE first_name=? AND last_name=? AND domain=?", new).fetchone()
+    if src and not dst:
+        conn.execute("UPDATE leads SET first_name=?, last_name=?, domain=? WHERE first_name=? AND last_name=? AND domain=?",
+                     (*new, *old))
+    elif src:
+        conn.execute("DELETE FROM leads WHERE first_name=? AND last_name=? AND domain=?", old)
+    m_old = conn.execute("SELECT * FROM lead_meta WHERE first_name=? AND last_name=? AND domain=?", old).fetchone()
+    m_new = conn.execute("SELECT * FROM lead_meta WHERE first_name=? AND last_name=? AND domain=?", new).fetchone()
+    if m_old:
+        if m_new:
+            tags = list(dict.fromkeys(t for t in f"{m_new['tags']},{m_old['tags']}".split(",") if t.strip()))
+            notes = "\n".join(x for x in (m_new["notes"], m_old["notes"]) if x)[:5000]
+            stage = max(m_new["pipeline"] or "", m_old["pipeline"] or "", key=lambda s: STAGE_ORDER.index(s) if s in STAGE_ORDER else 0)
+            score = m_new["score"] if m_new["score"] is not None else m_old["score"]
+            save_meta(conn, new, stage, ",".join(tags), notes, score)
+            conn.execute("DELETE FROM lead_meta WHERE first_name=? AND last_name=? AND domain=?", old)
+        else:
+            conn.execute("UPDATE lead_meta SET first_name=?, last_name=?, domain=? WHERE first_name=? AND last_name=? AND domain=?",
+                         (*new, *old))
+    conn.execute("UPDATE lead_channels SET first_name=?, last_name=?, domain=? WHERE first_name=? AND last_name=? AND domain=?",
+                 (*new, *old))
+
+
 @app.post("/api/leads/inbound")
 def inbound_lead():
-    """A visitor who asked to be contacted (website chat, form, n8n).
+    """A person who reached out: website chat, a form, n8n, Instagram, WhatsApp or a saved LinkedIn profile.
 
-    Body: email and/or phone (one required), name, company, score (0-100), page,
-    summary, recording_url, chat_url, source (default "website-chat").
-    The lead is saved (verified with Reoon when a key is set) and marked
-    pipeline "interested" with an "inbound" tag; details go to its notes.
+    Body (at least one of email, phone, instagram, whatsapp, linkedin_url):
+      email, phone, name, company, score (0-100), page, summary (or text), recording_url, chat_url,
+      source (default "website-chat"), channel (instagram | whatsapp | linkedin | website),
+      instagram (username), instagram_id, whatsapp (number), linkedin_url, headline,
+      stage ("new", "contacted", "interested", ...; default "interested"; never moves a lead backwards).
+    The same person is recognised again by any of these, so a later email or phone joins the same lead.
+    No LeadOcean / Apollo credits are spent; an email is checked with Reoon when a key is set.
     """
     body = request.get_json(silent=True) or {}
+    text = _clip(body.get("summary") or body.get("text") or body.get("message"), 1000)
     email = _clip(body.get("email"), 254).lower()
-    phone = "".join(ch for ch in _clip(body.get("phone"), 32) if ch.isdigit() or ch == "+")
     if email and not INBOUND_EMAIL_RE.match(email):
         return jsonify({"error": "The email address is not valid."}), 400
-    if not email and len(phone.lstrip("+")) < 8:
-        return jsonify({"error": "An email or phone number is needed."}), 400
-
+    if not email and text:  # someone typed their email in a DM
+        m = EMAIL_IN_TEXT_RE.search(text)
+        email = m.group(0).lower() if m and INBOUND_EMAIL_RE.match(m.group(0)) else ""
+    phone = "".join(ch for ch in _clip(body.get("phone"), 32) if ch.isdigit() or ch == "+")
+    channel = _clip(body.get("channel"), 20).lower()
+    if channel not in CHANNELS:
+        channel = "website"
+    ids = channel_ids(body, email, phone)
+    if not ids:
+        if phone:
+            return jsonify({"error": "The phone number is too short."}), 400
+        return jsonify({"error": "An email, phone, Instagram, WhatsApp or LinkedIn contact is needed."}), 400
+    source = _clip(body.get("source"), 40) or ("website-chat" if channel == "website" else channel)
+    stage_in = _clip(body.get("stage"), 20).lower()
+    stage_in = "" if stage_in == "new" else stage_in if stage_in in PIPELINE_VALUES - {""} else "interested"
     name = " ".join(_clip(body.get("name"), 120).split())
-    if email:
-        local, domain = email.split("@", 1)
-    else:
-        local, domain = phone, "phone"
-    if name:
-        first, _, last = name.partition(" ")
-    else:
-        first, last = local, ""
-    source = _clip(body.get("source"), 40) or "website-chat"
-    try:
-        score = max(0, min(100, int(body.get("score", 0))))
-    except (TypeError, ValueError):
-        score = 0
+    now = datetime.now().isoformat(timespec="seconds")
 
     conn = db()
     try:
-        existing = conn.execute(
-            "SELECT * FROM leads WHERE first_name=? AND last_name=? AND domain=?", (first, last, domain)
-        ).fetchone()
-        created = existing is None
-        if email:
-            if existing and existing["email"] == email and existing["status"] in ("valid", "risky"):
-                status = existing["status"]
+        # 1. Someone we already know by any of their handles, or by email?
+        key = None
+        for ch, handle, _url in ids:
+            r = conn.execute("SELECT first_name, last_name, domain FROM lead_channels WHERE channel=? AND handle=?",
+                             (ch, handle)).fetchone()
+            if r and conn.execute("SELECT 1 FROM leads WHERE first_name=? AND last_name=? AND domain=?", tuple(r)).fetchone():
+                key = tuple(r)
+                break
+        if key is None and email:
+            r = conn.execute("SELECT first_name, last_name, domain FROM leads WHERE email=? LIMIT 1", (email,)).fetchone()
+            key = tuple(r) if r else None
+        # 2. A new lead: keyed by email domain, else by the channel handle (so two "Priya"s never collide).
+        if key is None:
+            primary = next((i for i in ids if i[0] in ("instagram", "whatsapp", "linkedin")), None)
+            if email:
+                local, domain = email.split("@", 1)
+            elif primary:
+                local, domain = primary[1].split("/")[-1].removeprefix("id:"), f"{primary[0]}:{primary[1]}"
             else:
-                st = lp.verify(email)
-                status = "valid" if st in lp.VALID else "risky" if st in lp.RISKY or st == "unknown" else "invalid"
-        else:
-            status = "phone"
-        conn.execute("INSERT OR REPLACE INTO leads VALUES (?,?,?,?,?,?,?)",
-                     (first, last, domain, email or None, status, source,
-                      datetime.now().isoformat(timespec="seconds")))
+                local, domain = phone, "phone:" + _digits(phone)
+            first, _, last = name.partition(" ") if name else (local, "", "")
+            key = (first, last, domain)
+        existing = conn.execute("SELECT * FROM leads WHERE first_name=? AND last_name=? AND domain=?", key).fetchone()
+        created = existing is None
 
-        meta = conn.execute(
-            "SELECT * FROM lead_meta WHERE first_name=? AND last_name=? AND domain=?", (first, last, domain)
-        ).fetchone()
+        # 3. Email and status
+        old_email = (existing["email"] if existing else "") or ""
+        if email and email == old_email and existing["status"] in ("valid", "risky"):
+            status = existing["status"]
+        elif email:
+            st = lp.verify(email)
+            status = "valid" if st in lp.VALID else "risky" if st in lp.RISKY or st == "unknown" else "invalid"
+        elif existing and old_email:
+            email, status = old_email, existing["status"]
+        else:
+            status = "phone" if (phone or any(c == "whatsapp" for c, _h, _u in ids)) else "social"
+        if existing:
+            conn.execute("UPDATE leads SET email=?, status=? WHERE first_name=? AND last_name=? AND domain=?",
+                         (email or None, status, *key))
+        else:
+            conn.execute("INSERT INTO leads VALUES (?,?,?,?,?,?,?)", (*key, email or None, status, source, now))
+        for ch, handle, url in ids:
+            conn.execute("INSERT OR REPLACE INTO lead_channels VALUES (?,?,?,?,?,?,?)", (ch, handle, *key, url, now))
+
+        # 4. Stage, tags, notes, score
+        meta = conn.execute("SELECT * FROM lead_meta WHERE first_name=? AND last_name=? AND domain=?", key).fetchone()
         tags = [t.strip() for t in ((meta["tags"] if meta else "") or "").split(",") if t.strip()]
-        for t in ("inbound", source):
-            if t not in tags:
+        for t in ("inbound", source, channel if channel != "website" else ""):
+            if t and t not in tags:
                 tags.append(t)
-        line = [f"[{datetime.now():%Y-%m-%d %H:%M}] {source} · score {score}"]
-        for label, key, n in (("phone", None, 0), ("company", "company", 120), ("page", "page", 300),
-                              ("summary", "summary", 1000), ("recording", "recording_url", 300),
-                              ("chat", "chat_url", 300)):
-            val = phone if label == "phone" else _clip(body.get(key), n)
+        try:
+            score = max(0, min(100, int(body.get("score", 0))))
+        except (TypeError, ValueError):
+            score = 0
+        line = [f"[{datetime.now():%Y-%m-%d %H:%M}] {source}" + (f" · score {score}" if "score" in body else "")]
+        handles = {c: h for c, h, _u in ids}
+        for label, val in (("instagram", "@" + handles["instagram"] if "instagram" in handles and not handles["instagram"].startswith("id:") else ""),
+                           ("whatsapp", "+" + handles["whatsapp"] if "whatsapp" in handles else ""),
+                           ("phone", phone), ("linkedin", profile_url("linkedin", handles["linkedin"]) if "linkedin" in handles else ""),
+                           ("headline", _clip(body.get("headline"), 200)), ("company", _clip(body.get("company"), 120)),
+                           ("page", _clip(body.get("page"), 300)), ("message" if channel in ("instagram", "whatsapp") else "summary", text),
+                           ("recording", _clip(body.get("recording_url"), 300)), ("chat", _clip(body.get("chat_url"), 300))):
             if val:
                 line.append(f"{label}: {val}")
         old_notes = (meta["notes"] if meta else "") or ""
         notes = (" | ".join(line) + ("\n" + old_notes if old_notes else ""))[:5000]
-        pipeline = meta["pipeline"] if meta and meta["pipeline"] in ("replied", "closed") else "interested"
-        old_score = meta["score"] if meta and "score" in meta.keys() else None
-        save_meta(conn, (first, last, domain), pipeline, ",".join(tags), notes,
-                  score if "score" in body else old_score)
+        old_stage = (meta["pipeline"] if meta else "") or ""
+        pipeline = max(old_stage, stage_in, key=lambda s: STAGE_ORDER.index(s) if s in STAGE_ORDER else 0)
+        old_score = meta["score"] if meta else None
+        save_meta(conn, key, pipeline, ",".join(tags), notes, score if "score" in body else old_score)
         conn.commit()
     finally:
         conn.close()
 
     if created:
-        who = name or email or phone
-        notify.alert("inbound", f"inbound-{domain}-{first}-{last}",
-                     f"LeadFinder: new website lead ({who})",
-                     [line[0], *(x for x in line[1:])])
+        who = name or email or phone or next((h for _c, h, _u in ids), "")
+        notify.alert("inbound", f"inbound-{key[2]}-{key[0]}-{key[1]}",
+                     f"LeadFinder: new {channel if channel != 'website' else 'website'} lead ({who})", line)
     return jsonify({"ok": True, "created": created, "lead": {
-        "first_name": first, "last_name": last, "domain": domain, "email": email or None,
-        "phone": phone or None, "status": status, "pipeline": pipeline, "tags": ",".join(tags)}})
+        "first_name": key[0], "last_name": key[1], "domain": key[2], "email": email or None,
+        "phone": phone or None, "status": status, "pipeline": pipeline, "tags": ",".join(tags),
+        "channels": [{"channel": c, "handle": h, "url": u} for c, h, u in ids
+                     if c not in ("email", "phone") and not h.startswith("id:")]}})
+
+
+@app.post("/api/leads/find-email")
+def find_email_for_lead():
+    """Find the work email of a saved lead through its LinkedIn profile (spends source credits).
+    The lead keeps its stage, notes and handles; it moves to the person's company domain."""
+    key = lead_key(request.get_json(silent=True) or {})
+    if key is None:
+        return jsonify({"error": "Lead not found: name and company are needed."}), 400
+    if not any(os.getenv(env) for env in linkedin.LOOKUP_KEYS):
+        return jsonify({"error": "Finding an email from LinkedIn needs a LeadOcean, Apollo or Prospeo key."}), 400
+    conn = db()
+    try:
+        lead = conn.execute("SELECT * FROM leads WHERE first_name=? AND last_name=? AND domain=?", key).fetchone()
+        if lead is None:
+            return jsonify({"error": "Lead not found."}), 404
+        li = conn.execute("SELECT handle FROM lead_channels WHERE channel='linkedin' AND first_name=? AND last_name=? AND domain=?",
+                          key).fetchone()
+        if li is None:
+            return jsonify({"error": "This lead has no LinkedIn profile saved."}), 400
+        person, status, source, logs = linkedin.find_by_linkedin(conn, profile_url("linkedin", li["handle"]))
+        if person is None:
+            conn.commit()
+            return jsonify({"email": None, "status": "not_found", "log": "\n".join(logs), "lead": dict(key=list(key))})
+        new_domain = clean_domain(person.get("domain") or "") or person["email"].split("@", 1)[1]
+        new_key = ((person.get("first_name") or key[0]).strip(), (person.get("last_name") or key[1]).strip(), new_domain)
+        rekey_lead(conn, key, new_key)
+        conn.execute("UPDATE leads SET email=?, status=?, source=? WHERE first_name=? AND last_name=? AND domain=?",
+                     (person["email"], status, source, *new_key))
+        conn.execute("INSERT OR REPLACE INTO lead_channels VALUES (?,?,?,?,?,?,?)",
+                     ("email", person["email"], *new_key, "", datetime.now().isoformat(timespec="seconds")))
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({"email": person["email"], "status": status, "source": source, "log": "\n".join(logs),
+                    "first_name": new_key[0], "last_name": new_key[1], "domain": new_key[2]})
 
 
 @app.post("/api/reverify")

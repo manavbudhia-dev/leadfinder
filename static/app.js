@@ -15,16 +15,25 @@ const icon = (name, cls = "") => `<svg class="i ${cls}" viewBox="0 0 24 24"><use
 
 const PROVIDERS = ["leadocean", "apollo", "prospeo", "hunter"];
 const KEY_ENVS = ["LEADOCEAN_API_KEY", "REOON_API_KEY", "HUNTER_API_KEY", "PROSPEO_API_KEY", "APOLLO_API_KEY"];
-const PNAME = { leadocean: "LeadOcean", apollo: "Apollo", prospeo: "Prospeo", hunter: "Hunter", pattern: "Pattern guess", cache: "Saved" };
+const PNAME = { leadocean: "LeadOcean", apollo: "Apollo", prospeo: "Prospeo", hunter: "Hunter", pattern: "Pattern guess", cache: "Saved", instagram: "Instagram", whatsapp: "WhatsApp", linkedin: "LinkedIn", "website-chat": "Website chat" };
 const pname = (p) => PNAME[p] || cap(p || "");
-const STATUS = { valid: "Verified", risky: "Unsure", not_found: "Not found", invalid: "Invalid", phone: "Phone only" };
+const STATUS = { valid: "Verified", risky: "Unsure", not_found: "Not found", invalid: "Invalid", phone: "Phone only", social: "No email yet" };
 const STAGE = { "": "New", contacted: "Contacted", interested: "Interested", replied: "Replied", closed: "Closed" };
 const TEMP = { hot: "Hot", warm: "Warm", cold: "Cold" };
 const AV = ["#7c6cf5", "#ec4899", "#3b82f6", "#16a34a", "#f59e0b", "#06b6d4", "#a855f7", "#ef4444"];
 const avColor = (s) => AV[[...String(s)].reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 7) % AV.length];
 const initials = (f, l) => ((f || "?")[0] + ((l || "")[0] || "")).toUpperCase();
 const fullName = (r) => `${r.first_name || ""} ${r.last_name || ""}`.trim() || r.email || "Unknown";
-const company = (r) => (r.domain === "phone" ? "Phone lead" : r.domain || "");
+const CH = { instagram: ["Instagram", "ig"], whatsapp: ["WhatsApp", "wa"], linkedin: ["LinkedIn", "li"] };
+function company(r) {
+  const d = r.domain || "", [kind, handle] = d.includes(":") ? [d.slice(0, d.indexOf(":")), d.slice(d.indexOf(":") + 1)] : ["", ""];
+  if (d === "phone" || kind === "phone") return "Phone lead";
+  if (kind === "instagram") return handle.startsWith("id:") ? "Instagram" : "Instagram · @" + handle;
+  if (kind === "whatsapp") return "WhatsApp · +" + handle;
+  if (kind === "linkedin") return "LinkedIn";
+  return d;
+}
+const chBadges = (r) => (r.channels || []).filter((c) => CH[c.channel] && c.url).map((c) => `<a class="ch-${c.channel}" href="${esc(c.url)}" target="_blank" rel="noopener" title="Open ${CH[c.channel][0]}" aria-label="Open ${CH[c.channel][0]}">${icon(CH[c.channel][1])}</a>`).join("");
 
 function rel(ts) {
   if (!ts) return "";
@@ -167,7 +176,7 @@ matchMedia("(prefers-color-scheme: light)").addEventListener("change", (e) => {
 // =====================================================================
 // router (hash pages) + nav pill
 // =====================================================================
-const PAGES = ["find", "leads", "bulk", "dash", "auto", "settings"];
+const PAGES = ["find", "leads", "bulk", "dash", "auto", "settings", "save"];
 let page = null;
 function moveNav() {
   const nav = $("nav"), on = nav.querySelector("a.on"), k = nav.querySelector(".nav-k");
@@ -185,10 +194,10 @@ function route() {
   $$("#nav a").forEach((a) => { const on = a.dataset.page === next; a.classList.toggle("on", on); if (on) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); });
   moveNav();
   if (changed) window.scrollTo({ top: 0, behavior: "instant" in window ? "instant" : "auto" });
-  document.title = { find: "Find email", leads: "My leads", bulk: "Bulk upload", dash: "Dashboard", auto: "Automation", settings: "Settings" }[next] + " · LeadFinder";
+  document.title = { find: "Find email", leads: "My leads", bulk: "Bulk upload", dash: "Dashboard", auto: "Automation", settings: "Settings", save: "Save LinkedIn lead" }[next] + " · LeadFinder";
   if (next !== "leads") clearSelection();
   requestAnimationFrame(() => $$(`.page.on .seg`).forEach(moveKnob));
-  ({ find: loadRecent, leads: () => loadLeads(), bulk: loadJobsList, dash: loadDashboard, auto: loadAutomation, settings: () => loadSettings().catch((e) => setMsg($("settings-msg"), e.message, "err")) })[next]();
+  ({ save: loadSave, find: loadRecent, leads: () => loadLeads(), bulk: loadJobsList, dash: loadDashboard, auto: loadAutomation, settings: () => loadSettings().catch((e) => setMsg($("settings-msg"), e.message, "err")) })[next]();
 }
 const go = (name) => { if (location.hash === "#/" + name) route(); else location.hash = "#/" + name; };
 window.addEventListener("hashchange", route);
@@ -418,7 +427,7 @@ const keyOf = (r) => JSON.stringify([r.first_name || "", r.last_name || "", r.do
 const keyObj = (k) => { const [first_name, last_name, domain] = JSON.parse(k); return { first_name, last_name, domain }; };
 const leadIndex = new Map();     // key -> row, for every lead shown anywhere
 const pendingDelete = new Map(); // key -> row, deleted but still undoable
-const L = { q: "", f: "", stage: "", rows: [], shown: 0, sel: new Set(), ctl: null, seq: 0 };
+const L = { q: "", f: "", stage: "", channel: "", rows: [], shown: 0, sel: new Set(), ctl: null, seq: 0 };
 const PAGE_SIZE = 50;
 
 function leadsParams() {
@@ -428,6 +437,7 @@ function leadsParams() {
   if (kind === "status") p.set("status", val);
   if (kind === "temp") p.set("temp", val);
   if (L.stage) p.set("pipeline", L.stage);
+  if (L.channel) p.set("channel", L.channel);
   return p;
 }
 async function loadLeads(keepScroll) {
@@ -452,7 +462,7 @@ function leadRow(r, i = 0) {
   const k = keyOf(r), sel = L.sel.has(k), nm = fullName(r);
   return `<div class="lr${sel ? " sel" : ""}" data-k="${esc(k)}" tabindex="0" style="animation-delay:${Math.min(i, 12) * 25}ms">
    <label class="ck"><input type="checkbox" class="rck"${sel ? " checked" : ""} aria-label="Select ${esc(nm)}"><i></i></label>
-   <div class="who"><span class="av" style="background:${avColor(nm)}">${esc(initials(r.first_name, r.last_name))}</span><div><b>${esc(nm)}</b><small>${esc(company(r))}${r.found_at ? " · " + esc(rel(r.found_at)) : ""}</small></div></div>
+   <div class="who"><span class="av" style="background:${avColor(nm)}">${esc(initials(r.first_name, r.last_name))}</span><div><b><span>${esc(nm)}</span>${(r.channels || []).length ? `<span class="chs">${chBadges(r)}</span>` : ""}</b><small>${esc(company(r))}${r.found_at ? " · " + esc(rel(r.found_at)) : ""}</small></div></div>
    <div class="eml">${r.email ? `<span>${esc(r.email)}</span>${copyBtn(r.email)}` : '<span class="none">No email</span>'}</div>
    <div class="meta">
     <span><span class="st ${esc(r.status)}">${esc(STATUS[r.status] || r.status || "–")}</span></span>
@@ -466,7 +476,7 @@ function renderLeads() {
   const list = $("leads-list"), n = L.rows.length;
   $("leads-count").textContent = n ? n.toLocaleString() : "";
   if (!n) {
-    const filtered = L.q || L.f || L.stage;
+    const filtered = L.q || L.f || L.stage || L.channel;
     list.innerHTML = filtered ? emptyState("search", "No leads match", "Try another search or filter.", '<button type="button" class="btn" id="clear-filters">Clear filters</button>')
       : emptyState("leads", "No leads yet", "Leads you find show up here.", '<a class="btn p" href="#/find">Find an email</a>');
     const c = $("clear-filters"); if (c) c.addEventListener("click", clearFilters);
@@ -495,7 +505,7 @@ function replaceRow(r) {
   el.replaceWith(nw); return nw;
 }
 function clearFilters() {
-  L.q = ""; L.f = ""; L.stage = ""; $("leads-q").value = ""; $("gsearch").value = ""; $("leads-stage").value = "";
+  L.q = ""; L.f = ""; L.stage = ""; L.channel = ""; $("leads-q").value = ""; $("gsearch").value = ""; $("leads-stage").value = ""; $("leads-channel").value = "";
   $$("#leads-filter .chip").forEach((c) => c.classList.toggle("on", c.dataset.f === ""));
   loadLeads();
 }
@@ -508,6 +518,7 @@ $$("#leads-filter .chip").forEach((c) => c.addEventListener("click", () => {
   L.shown = 0; loadLeads();
 }));
 $("leads-stage").addEventListener("change", () => { L.stage = $("leads-stage").value; L.shown = 0; loadLeads(); });
+$("leads-channel").addEventListener("change", () => { L.channel = $("leads-channel").value; L.shown = 0; loadLeads(); });
 
 // global search box (top bar) searches your leads live
 const gSearch = debounce(() => { L.q = $("gsearch").value.trim(); $("leads-q").value = L.q; if (page !== "leads") go("leads"); else loadLeads(); }, 300);
@@ -543,7 +554,7 @@ $("leads-list").addEventListener("click", async (e) => {
     if (act.dataset.act === "recheck") recheck(r, act);
     return;
   }
-  if (e.target.closest(".ck,.stg,[data-copy]")) return;
+  if (e.target.closest(".ck,.stg,[data-copy],a")) return;
   openDrawerFor(r);
 });
 $("leads-list").addEventListener("keydown", (e) => {
@@ -708,6 +719,9 @@ function paintDrawer(full) {
   const facts = [["Found by", pname(r.source) || "–"], ["Added", r.found_at ? new Date(r.found_at.length <= 10 ? r.found_at + "T00:00" : r.found_at).toLocaleString() : "–"]];
   $("dr-facts").innerHTML = facts.map(([a, b]) => `<dt>${esc(a)}</dt><dd>${esc(b)}</dd>`).join("");
   $("dr-reverify").hidden = !r.email;
+  const chans = (r.channels || []).filter((c) => CH[c.channel] && c.url);
+  $("dr-reach").innerHTML = chans.map((c) => `<a class="ch-${c.channel}" href="${esc(c.url)}" target="_blank" rel="noopener">${icon(CH[c.channel][1])}${c.channel === "whatsapp" ? "Chat on WhatsApp" : "Open " + CH[c.channel][0]}</a>`).join("");
+  $("dr-findli").hidden = !(chans.some((c) => c.channel === "linkedin") && r.status !== "valid");
   requestAnimationFrame(() => moveKnob(seg));
 }
 $("dr-x").addEventListener("click", closeDrawer);
@@ -737,6 +751,18 @@ const saveNotes = debounce(async () => {
 function flushNotes() { if (notesDirty) { saveNotes.cancel(); notesDirty = true; const r = drawerLead; postJson("/api/leads/meta", { first_name: r.first_name, last_name: r.last_name, domain: r.domain, notes: $("dr-notes").value, tags: $("dr-tags").value }, { quiet: true }).then((res) => { if (res.lead) { Object.assign(r, res.lead); replaceRow(r); } }).catch((e) => toast(e.message, "err")); notesDirty = false; } }
 ["dr-notes", "dr-tags"].forEach((id) => $(id).addEventListener("input", () => { notesDirty = true; saveNotes(); }));
 $("dr-reverify").addEventListener("click", () => drawerLead && recheck(drawerLead, $("dr-reverify")));
+$("dr-findli").addEventListener("click", async () => {
+  const r = drawerLead; if (!r) return;
+  const b = $("dr-findli"); b.classList.add("busy");
+  try {
+    const res = await postJson("/api/leads/find-email", { first_name: r.first_name, last_name: r.last_name, domain: r.domain }, { quiet: true });
+    if (!res.email) { toast("No email found for this profile", "err"); return; }
+    toast(`Found ${res.email}`);
+    const k = keyOf(r); leadIndex.delete(k);
+    Object.assign(r, { first_name: res.first_name, last_name: res.last_name, domain: res.domain, email: res.email, status: res.status, source: res.source, temp: null });
+    closeDrawer(); refreshViews(); setTimeout(() => openDrawerFor(r), 350);
+  } catch (e) { toast(e.message, "err"); } finally { b.classList.remove("busy"); }
+});
 $("dr-delete").addEventListener("click", () => drawerLead && deleteLeads([keyOf(drawerLead)]));
 
 // Esc: close menus / drawer
@@ -972,7 +998,7 @@ $("lo-sync").addEventListener("click", async () => {
 // automation: schedules, outreach, tokens
 // =====================================================================
 async function loadAutomation() {
-  loadSchedules(); loadTokens();
+  loadSchedules(); loadTokens(); paintConnections();
   try {
     const s = settings || (await loadSettings());
     setPlat(s.outreach.provider);
@@ -1166,6 +1192,80 @@ document.addEventListener("visibilitychange", () => {
   if (page === "leads" && !drawerLead && !L.sel.size) loadLeads(true);
 });
 setInterval(() => { if (document.visibilityState === "visible") { refreshNotifs(); refreshCount(); } }, 60000);
+
+// =====================================================================
+// leads from other apps: Autopilot (Instagram + WhatsApp) and LinkedIn
+// =====================================================================
+const BOOKMARKLET = (origin) => "javascript:" + encodeURIComponent(`(()=>{var u=location.href.split(/[?#]/)[0];if(!/linkedin\\.com\\/(in|sales\\/lead|company)\\//.test(u)){alert('Open a LinkedIn profile first, then click Save to LeadFinder.');return}var g=function(s){var e=document.querySelector(s);return e?e.innerText.trim():''};var n=g('main h1')||g('h1');var t=g('main .text-body-medium')||g('.text-body-medium');window.open('${origin}/#/save?'+new URLSearchParams({li:u,name:n,title:t}),'_blank')})()`);
+function paintConnections() {
+  $("lf-origin").textContent = location.origin;
+  $("lf-origin-copy").dataset.copy = location.origin;
+  $("bookmarklet").href = BOOKMARKLET(location.origin);
+  api("/api/tokens").then((rows) => {
+    const t = rows.find((x) => /autopilot/i.test(x.name || ""));
+    $("ap-state").textContent = !t ? "Not connected yet." : t.last_used ? `Connected. Autopilot last sent a lead ${rel(t.last_used)}.` : "Key created. Waiting for the first lead from Autopilot.";
+  }).catch(() => {});
+}
+$("bookmarklet").addEventListener("click", (e) => { e.preventDefault(); toast("Drag this button to your bookmarks bar", "ok"); });
+$("ap-key").addEventListener("click", async () => {
+  try {
+    const r = await postJson("/api/tokens", { name: "Autopilot" });
+    $("ap-show").querySelector("code").textContent = r.token; $("ap-copy").dataset.copy = r.token; $("ap-show").hidden = false;
+    toast("Key created. Copy it now; it won’t be shown again.");
+    loadTokens(); paintConnections();
+  } catch (e) { toast(e.message, "err"); }
+});
+$("li-paste").addEventListener("keydown", (e) => { if (e.key === "Enter") openSave($("li-paste").value.trim()); });
+$("li-paste").addEventListener("paste", () => setTimeout(() => openSave($("li-paste").value.trim()), 0));
+function openSave(url) {
+  if (!/linkedin\.com\/(in|sales\/lead|company)\//i.test(url)) { toast("Paste a LinkedIn profile link", "err"); return; }
+  $("li-paste").value = "";
+  location.hash = "#/save?" + new URLSearchParams({ li: url });
+}
+
+// ----- the Save LinkedIn lead page (opened by the bookmark) -----
+let saveData = null;
+function loadSave() {
+  const q = new URLSearchParams((location.hash.split("?")[1] || ""));
+  const url = q.get("li") || "";
+  saveData = { url, name: (q.get("name") || "").replace(/\s+/g, " ").trim(), title: (q.get("title") || "").replace(/\s+/g, " ").trim() };
+  if (!url) { go("auto"); return; }
+  if (!saveData.name) { const slug = (url.match(/\/in\/([^/?#]+)/) || [])[1] || ""; saveData.name = decodeURIComponent(slug).replace(/-[0-9a-f]{6,}$/i, "").replace(/[-_]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()); }
+  const [f, l] = [saveData.name.split(" ")[0], saveData.name.split(" ").slice(1).join(" ")];
+  $("sv-av").textContent = initials(f, l); $("sv-av").style.background = avColor(saveData.name);
+  $("sv-name").textContent = saveData.name || "LinkedIn profile"; $("sv-title").textContent = saveData.title;
+  $("sv-url").textContent = url.replace(/^https?:\/\/(www\.)?/, ""); $("sv-url").href = url;
+  $("sv-name-in").value = saveData.name; $("sv-title-in").value = saveData.title;
+  $("sv-result").innerHTML = ""; setMsg($("sv-msg"), "");
+  $("sv-find").hidden = $("sv-save").hidden = false;
+}
+async function saveLinkedIn(findEmail) {
+  const name = $("sv-name-in").value.trim();
+  if (!name) { const f = $("sv-name-in").closest(".fld"); f.classList.add("bad"); shake(f); return; }
+  try {
+    const r = await postJson("/api/leads/inbound", { channel: "linkedin", source: "linkedin", linkedin_url: saveData.url, name, headline: $("sv-title-in").value.trim(), stage: "new" });
+    let lead = r.lead, found = null;
+    if (findEmail && lead.status !== "valid") {
+      setMsg($("sv-msg"), "Saved. Looking for the email…");
+      try { found = await postJson("/api/leads/find-email", { first_name: lead.first_name, last_name: lead.last_name, domain: lead.domain }, { quiet: true }); }
+      catch (e) { setMsg($("sv-msg"), `Saved, but the email search failed: ${e.message}`, "warn"); }
+      if (found && found.email) lead = { ...lead, first_name: found.first_name, last_name: found.last_name, domain: found.domain, email: found.email, status: found.status };
+    }
+    $("sv-find").hidden = $("sv-save").hidden = true;
+    if (!$("sv-msg").classList.contains("warn")) setMsg($("sv-msg"), r.created ? "Saved to your leads." : "Already in your leads — updated.", "ok");
+    const st = lead.email ? (lead.status === "valid" ? "valid" : "risky") : findEmail ? "not_found" : "valid";
+    $("sv-result").innerHTML = `<div class="res ${st}"><svg class="seal" viewBox="0 0 40 40" aria-hidden="true"><circle cx="20" cy="20" r="17"/>${SEAL[st]}</svg><div class="rb">
+      <div class="rt">${lead.email ? "Email found" : findEmail ? "No email found yet" : "Lead saved"}</div>${lead.email ? `<div class="em">${esc(lead.email)}</div>` : ""}
+      <div class="rs">${lead.email ? esc(STATUS[lead.status] || "") : findEmail ? "You can try again later from the lead’s details." : "Find the email any time from the lead’s details."}</div></div>
+      <div class="ra">${lead.email ? `<button type="button" class="btn p cp" data-copy="${esc(lead.email)}">${icon("copy", "a")}${icon("check", "b")}<span>Copy</span><span class="tip">Copied</span></button>` : ""}<button type="button" class="btn" id="sv-open">Open lead</button><button type="button" class="btn" id="sv-close">Back to LinkedIn</button></div></div>`;
+    $("sv-open").onclick = () => { go("leads"); setTimeout(() => openDrawerFor(lead), 300); };
+    $("sv-close").onclick = () => { window.close(); setTimeout(() => go("leads"), 200); };
+    refreshCount();
+  } catch (e) { setMsg($("sv-msg"), e.message, "err"); }
+}
+$("sv-find").addEventListener("click", () => saveLinkedIn(true));
+$("sv-save").addEventListener("click", () => saveLinkedIn(false));
+$("sv-name-in").addEventListener("input", () => $("sv-name-in").closest(".fld").classList.remove("bad"));
 
 // =====================================================================
 // start

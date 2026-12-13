@@ -61,3 +61,9 @@ API keys, limits, order and Resend settings can also be set in the UI (stored en
 ```
 
 Email or phone is required. The email is checked with Reoon when a key is set (otherwise saved as *risky*); no LeadOcean/Apollo credits are spent. The lead gets pipeline **interested**, tags `inbound,<source>`, and a dated line in its notes; a later call for the same person adds a new line and keeps a `replied`/`closed` stage. A first-time lead sends the **New inbound lead** email alert (Settings → Alerts).
+
+## Leads: delete, score, live lookup
+
+- `POST /api/leads/delete` with `{"leads": [{"first_name", "last_name", "domain"}]}` deletes leads and their stage/tags/notes. The UI waits 5 seconds (Undo) before sending it.
+- Every lead has a **score** (0-100) shown as Hot (70+), Warm (40+) or Cold. It is worked out from the email status, the stage and the inbound tag, unless you set Hot/Warm/Cold yourself or the website chat sends a `score`. `POST /api/leads/meta` takes `score` (`hot`, `warm`, `cold`, `auto` or a number) and changes only the fields you send. `/api/history` accepts `temp=hot|warm|cold` and `limit`.
+- `GET /api/leads/lookup?first=&last=&domain=` says whether a person is already saved; the Find page calls it while you type so you don't spend credits twice.

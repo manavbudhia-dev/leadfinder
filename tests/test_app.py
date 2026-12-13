@@ -676,5 +676,74 @@ class WaterfallTest(unittest.TestCase):
         self.assertEqual((email, status, source), (None, "not_found", None))
 
 
+class InboundLeadTest(BaseTest):
+    def _token(self):
+        os.environ["APP_PASSWORD"] = "pw"
+        self.client.post("/api/login", json={"password": "pw"})
+        token = self.client.post("/api/tokens", json={"name": "n8n"}).json["token"]
+        self.client.post("/api/logout")
+        return {"Authorization": f"Bearer {token}"}
+
+    def test_requires_auth(self):
+        os.environ["APP_PASSWORD"] = "pw"
+        r = self.client.post("/api/leads/inbound", json={"email": "a@b.com"})
+        self.assertEqual(r.status_code, 401)
+
+    def test_validation(self):
+        h = self._token()
+        self.assertEqual(self.client.post("/api/leads/inbound", json={}, headers=h).status_code, 400)
+        self.assertEqual(self.client.post("/api/leads/inbound", json={"email": "not-an-email"}, headers=h).status_code, 400)
+        self.assertEqual(self.client.post("/api/leads/inbound", json={"phone": "123"}, headers=h).status_code, 400)
+
+    def test_email_lead_saved_and_tagged(self):
+        h = self._token()
+        with mock.patch.object(lp, "verify", return_value="valid"):
+            r = self.client.post("/api/leads/inbound", headers=h, json={
+                "email": "Priya@SalonGlow.in", "name": "Priya Sharma", "phone": "+91 98765 43210",
+                "company": "Salon Glow", "score": 80, "page": "https://zealcoder.in/#work",
+                "summary": "Wants Instagram DM automation", "recording_url": "https://clarity.microsoft.com/x"})
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.json["created"])
+        lead = r.json["lead"]
+        self.assertEqual((lead["first_name"], lead["last_name"], lead["domain"]), ("Priya", "Sharma", "salonglow.in"))
+        self.assertEqual(lead["status"], "valid")
+        self.assertEqual(lead["pipeline"], "interested")
+        rows = self.client.get("/api/history?pipeline=interested", headers=h).json
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["email"], "priya@salonglow.in")
+        self.assertIn("inbound", rows[0]["tags"])
+        self.assertIn("score 80", rows[0]["notes"])
+        self.assertIn("+919876543210", rows[0]["notes"])
+        # second chat from same person: not re-verified, notes stack, not a new lead
+        with mock.patch.object(lp, "verify", side_effect=AssertionError("should not verify again")):
+            r = self.client.post("/api/leads/inbound", headers=h, json={
+                "email": "priya@salonglow.in", "name": "Priya Sharma", "score": 90})
+        self.assertFalse(r.json["created"])
+        notes = self.client.get("/api/history", headers=h).json[0]["notes"]
+        self.assertIn("score 90", notes.splitlines()[0])
+        self.assertIn("score 80", notes)
+
+    def test_unverified_without_reoon_is_risky(self):
+        h = self._token()
+        r = self.client.post("/api/leads/inbound", headers=h, json={"email": "x@gmail.com"})
+        self.assertEqual(r.json["lead"]["status"], "risky")
+        self.assertEqual(r.json["lead"]["first_name"], "x")
+
+    def test_phone_only_lead(self):
+        h = self._token()
+        r = self.client.post("/api/leads/inbound", headers=h, json={"phone": "+91 98765-43210", "name": "Ravi"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json["lead"]["status"], "phone")
+        self.assertEqual(r.json["lead"]["domain"], "phone")
+
+    def test_keeps_later_pipeline_stage(self):
+        h = self._token()
+        self.client.post("/api/leads/inbound", headers=h, json={"email": "a@acme.io", "name": "Ann Lee"})
+        self.client.post("/api/leads/meta", headers=h, json={"first_name": "Ann", "last_name": "Lee",
+                                                             "domain": "acme.io", "pipeline": "replied"})
+        r = self.client.post("/api/leads/inbound", headers=h, json={"email": "a@acme.io", "name": "Ann Lee"})
+        self.assertEqual(r.json["lead"]["pipeline"], "replied")
+
+
 if __name__ == "__main__":
     unittest.main()

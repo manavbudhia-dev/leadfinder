@@ -828,6 +828,97 @@ def update_meta():
     return jsonify({"ok": True})
 
 
+INBOUND_EMAIL_RE = __import__("re").compile(r"^[\w.+'-]+@[\w-]+(\.[\w-]+)+$")
+
+
+def _clip(value, n):
+    return str(value or "").strip()[:n]
+
+
+@app.post("/api/leads/inbound")
+def inbound_lead():
+    """A visitor who asked to be contacted (website chat, form, n8n).
+
+    Body: email and/or phone (one required), name, company, score (0-100), page,
+    summary, recording_url, chat_url, source (default "website-chat").
+    The lead is saved (verified with Reoon when a key is set) and marked
+    pipeline "interested" with an "inbound" tag; details go to its notes.
+    """
+    body = request.get_json(silent=True) or {}
+    email = _clip(body.get("email"), 254).lower()
+    phone = "".join(ch for ch in _clip(body.get("phone"), 32) if ch.isdigit() or ch == "+")
+    if email and not INBOUND_EMAIL_RE.match(email):
+        return jsonify({"error": "Email sahi format mein nahi hai."}), 400
+    if not email and len(phone.lstrip("+")) < 8:
+        return jsonify({"error": "Email ya phone chahiye."}), 400
+
+    name = " ".join(_clip(body.get("name"), 120).split())
+    if email:
+        local, domain = email.split("@", 1)
+    else:
+        local, domain = phone, "phone"
+    if name:
+        first, _, last = name.partition(" ")
+    else:
+        first, last = local, ""
+    source = _clip(body.get("source"), 40) or "website-chat"
+    try:
+        score = max(0, min(100, int(body.get("score", 0))))
+    except (TypeError, ValueError):
+        score = 0
+
+    conn = db()
+    try:
+        existing = conn.execute(
+            "SELECT * FROM leads WHERE first_name=? AND last_name=? AND domain=?", (first, last, domain)
+        ).fetchone()
+        created = existing is None
+        if email:
+            if existing and existing["email"] == email and existing["status"] in ("valid", "risky"):
+                status = existing["status"]
+            else:
+                st = lp.verify(email)
+                status = "valid" if st in lp.VALID else "risky" if st in lp.RISKY or st == "unknown" else "invalid"
+        else:
+            status = "phone"
+        conn.execute("INSERT OR REPLACE INTO leads VALUES (?,?,?,?,?,?,?)",
+                     (first, last, domain, email or None, status, source,
+                      datetime.now().isoformat(timespec="seconds")))
+
+        meta = conn.execute(
+            "SELECT * FROM lead_meta WHERE first_name=? AND last_name=? AND domain=?", (first, last, domain)
+        ).fetchone()
+        tags = [t.strip() for t in ((meta["tags"] if meta else "") or "").split(",") if t.strip()]
+        for t in ("inbound", source):
+            if t not in tags:
+                tags.append(t)
+        line = [f"[{datetime.now():%Y-%m-%d %H:%M}] {source} · score {score}"]
+        for label, key, n in (("phone", None, 0), ("company", "company", 120), ("page", "page", 300),
+                              ("summary", "summary", 1000), ("recording", "recording_url", 300),
+                              ("chat", "chat_url", 300)):
+            val = phone if label == "phone" else _clip(body.get(key), n)
+            if val:
+                line.append(f"{label}: {val}")
+        old_notes = (meta["notes"] if meta else "") or ""
+        notes = (" | ".join(line) + ("\n" + old_notes if old_notes else ""))[:5000]
+        pipeline = meta["pipeline"] if meta and meta["pipeline"] in ("replied", "closed") else "interested"
+        conn.execute("INSERT OR REPLACE INTO lead_meta VALUES (?,?,?,?,?,?,?)",
+                     (first, last, domain, pipeline, ",".join(tags), notes,
+                      datetime.now().isoformat(timespec="seconds")))
+        conn.commit()
+    finally:
+        conn.close()
+
+    if created:
+        who = name or email or phone
+        notify.alert("inbound", f"inbound-{domain}-{first}-{last}",
+                     f"LeadFinder: new website lead ({who})",
+                     [line[0], *(x for x in line[1:])])
+    return jsonify({"ok": True, "created": created, "lead": {
+        "first_name": first, "last_name": last, "domain": domain, "email": email or None,
+        "phone": phone or None, "status": status, "pipeline": pipeline, "tags": ",".join(tags)}})
+
+
 @app.post("/api/reverify")
 def reverify_one():
     body = request.get_json(silent=True) or {}

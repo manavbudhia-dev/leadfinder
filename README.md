@@ -48,3 +48,16 @@ python -m unittest discover tests -v             # all HTTP calls are mocked
 ```
 
 API keys, limits, order and Resend settings can also be set in the UI (stored encrypted with `SECRET_KEY`). Google client ID/secret and `ALLOWED_EMAILS` are server-only on purpose.
+
+## Inbound leads (website chat, forms, n8n)
+
+`POST /api/leads/inbound` saves a person who asked to be contacted. Authenticate with an API token (Settings → API tokens) as `Authorization: Bearer lf_...`.
+
+```json
+{"email": "priya@salonglow.in", "name": "Priya Sharma", "phone": "+91 98765 43210",
+ "company": "Salon Glow", "score": 80, "page": "https://zealcoder.in/#work",
+ "summary": "Wants Instagram DM automation", "recording_url": "https://clarity.microsoft.com/...",
+ "chat_url": "https://chat.zealcoder.in/admin#sid", "source": "website-chat"}
+```
+
+Email or phone is required. The email is checked with Reoon when a key is set (otherwise saved as *risky*); no LeadOcean/Apollo credits are spent. The lead gets pipeline **interested**, tags `inbound,<source>`, and a dated line in its notes; a later call for the same person adds a new line and keeps a `replied`/`closed` stage. A first-time lead sends the **New inbound lead** email alert (Settings → Alerts).

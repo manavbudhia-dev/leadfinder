@@ -1203,7 +1203,8 @@ function paintConnections() {
   $("bookmarklet").href = BOOKMARKLET(location.origin);
   api("/api/tokens").then((rows) => {
     const t = rows.find((x) => /autopilot/i.test(x.name || ""));
-    $("ap-state").textContent = !t ? "Not connected yet." : t.last_used ? `Connected. Autopilot last sent a lead ${rel(t.last_used)}.` : "Key created. Waiting for the first lead from Autopilot.";
+    const router = settings && settings.leads_hook_set ? " Leads go through your n8n Lead Router (Google Sheet + Telegram alerts)." : "";
+    $("ap-state").textContent = (!t ? "Not connected yet." : t.last_used ? `Connected. Autopilot last sent a lead ${rel(t.last_used)}.` : "Key created. Waiting for the first lead from Autopilot.") + router;
   }).catch(() => {});
 }
 $("bookmarklet").addEventListener("click", (e) => { e.preventDefault(); toast("Drag this button to your bookmarks bar", "ok"); });

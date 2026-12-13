@@ -899,5 +899,37 @@ class ChannelLeadTest(BaseTest):
         self.assertTrue(r.json["created"])
 
 
+class LeadRouterTest(BaseTest):
+    """The n8n Lead Router: hot flag, stable lead id, and events for leads saved in this app."""
+
+    def tearDown(self):
+        os.environ.pop("LEADS_HOOK_URL", None)
+
+    def test_became_hot_only_once(self):
+        r = self.client.post("/api/leads/inbound", json={"channel": "whatsapp", "whatsapp": "919812345678", "name": "Ravi K", "stage": "new"})
+        self.assertEqual((r.json["lead"]["temp"], r.json["became_hot"]), ("warm", False))
+        self.assertEqual(r.json["lead"]["lead_id"], "whatsapp:919812345678")
+        r = self.client.post("/api/leads/inbound", json={"channel": "whatsapp", "whatsapp": "919812345678", "stage": "interested"})
+        self.assertEqual((r.json["lead"]["temp"], r.json["became_hot"]), ("hot", True))
+        r = self.client.post("/api/leads/inbound", json={"channel": "whatsapp", "whatsapp": "919812345678", "text": "hi again"})
+        self.assertFalse(r.json["became_hot"])
+
+    def test_linkedin_save_in_app_tells_the_router_but_token_calls_do_not(self):
+        r = self.client.post("/api/settings", json={"leads_hook_url": "ftp://x"})
+        self.assertIn(r.status_code, (400, 401))
+        os.environ["LEADS_HOOK_URL"] = "https://n8n.example.com/webhook/lead-router-abc"
+        with mock.patch.object(webapp.requests, "post") as post:
+            self.client.post("/api/leads/inbound", json={"channel": "linkedin", "linkedin_url": "https://linkedin.com/in/ann-lee", "name": "Ann Lee", "stage": "new"})
+            time.sleep(0.2)
+            self.assertEqual(post.call_count, 1)
+            body = post.call_args.kwargs["json"]
+            self.assertEqual((body["event"], body["lead"]["lead_id"], body["lead"]["first_name"]), ("lead.inbound", "linkedin:in/ann-lee", "Ann"))
+            post.reset_mock()
+            self.client.post("/api/leads/inbound", headers={"Authorization": "Bearer lf_x"},
+                             json={"channel": "instagram", "instagram": "z.z"})
+            time.sleep(0.2)
+            self.assertEqual(post.call_count, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

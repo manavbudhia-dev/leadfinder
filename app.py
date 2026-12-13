@@ -602,6 +602,7 @@ def get_settings():
                    "to": os.getenv("NOTIFY_EMAIL", ""),
                    "events": [e for e in notify.ALL_EVENTS if notify.event_enabled(e)]},
         "webhook_set": bool(os.getenv("WEBHOOK_URL", "").strip()),
+        "leads_hook_set": bool(os.getenv("LEADS_HOOK_URL", "").strip()),
         "outreach": {
             "provider": os.getenv("OUTREACH_PROVIDER", "instantly"),
             "campaign": os.getenv("OUTREACH_CAMPAIGN", ""),
@@ -686,6 +687,15 @@ def save_settings():
         else:
             os.environ.pop("WEBHOOK_URL", None)
         persisted["WEBHOOK_URL"] = url
+    if "leads_hook_url" in body:  # the n8n Lead Router (set by Autopilot's one-click setup)
+        url = str(body["leads_hook_url"] or "").strip()
+        if url and not url.startswith(("http://", "https://")):
+            return jsonify({"error": "The Lead Router URL must start with https://."}), 400
+        if url:
+            os.environ["LEADS_HOOK_URL"] = url
+        else:
+            os.environ.pop("LEADS_HOOK_URL", None)
+        persisted["LEADS_HOOK_URL"] = url
     oc = body.get("outreach", {})
     if "provider" in oc:
         if oc["provider"] not in ("instantly", "smartlead", "lemlist"):
@@ -1081,6 +1091,43 @@ def rekey_lead(conn, old, new):
                  (*new, *old))
 
 
+def lead_snapshot(conn, key):
+    """One lead as the Lead Router sees it: row + stage/notes + score + handles + a stable id."""
+    r = conn.execute(
+        "SELECT l.*, COALESCE(m.pipeline,'') pipeline, COALESCE(m.tags,'') tags, COALESCE(m.notes,'') notes, "
+        "m.score score_set FROM leads l LEFT JOIN lead_meta m ON l.first_name=m.first_name AND "
+        "l.last_name=m.last_name AND l.domain=m.domain WHERE l.first_name=? AND l.last_name=? AND l.domain=?", key).fetchone()
+    if r is None:
+        return None
+    lead = add_score(dict(r))
+    lead["channels"] = lead_channels(conn, {key}).get(key, [])
+    first = lead["channels"][0] if lead["channels"] else None
+    # Stays the same when a LinkedIn lead later moves to its company domain, so a sheet row is updated, not duplicated.
+    lead["lead_id"] = f"{first['channel']}:{first['handle']}" if first else (lead["email"] or "|".join(key))
+    return lead
+
+
+def push_lead_event(event, lead, became_hot=False):
+    """Tells the n8n Lead Router about a lead saved here (LinkedIn bookmark, email found). Background, best effort."""
+    url = os.getenv("LEADS_HOOK_URL", "").strip()
+    if not url or lead is None:
+        return
+
+    def send():
+        try:
+            requests.post(url, json={"event": event, "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                                     "lead": lead, "became_hot": became_hot,
+                                     "app_url": request_root}, timeout=10)
+        except requests.RequestException:
+            pass
+    request_root = request.host_url.rstrip("/") if request else ""
+    threading.Thread(target=send, daemon=True).start()
+
+
+def _from_token():
+    return request.headers.get("Authorization", "").startswith("Bearer ")
+
+
 @app.post("/api/leads/inbound")
 def inbound_lead():
     """A person who reached out: website chat, a form, n8n, Instagram, WhatsApp or a saved LinkedIn profile.
@@ -1142,6 +1189,7 @@ def inbound_lead():
             key = (first, last, domain)
         existing = conn.execute("SELECT * FROM leads WHERE first_name=? AND last_name=? AND domain=?", key).fetchone()
         created = existing is None
+        was_hot = bool(existing) and lead_snapshot(conn, key)["temp"] == "hot"
 
         # 3. Email and status
         old_email = (existing["email"] if existing else "") or ""
@@ -1189,8 +1237,12 @@ def inbound_lead():
         old_score = meta["score"] if meta else None
         save_meta(conn, key, pipeline, ",".join(tags), notes, score if "score" in body else old_score)
         conn.commit()
+        snap = lead_snapshot(conn, key)
     finally:
         conn.close()
+    became_hot = snap["temp"] == "hot" and not was_hot
+    if not _from_token():  # saved in this app (LinkedIn bookmark); token calls come from the router itself
+        push_lead_event("lead.inbound", snap, became_hot)
 
     if created:
         who = name or email or phone or next((h for _c, h, _u in ids), "")
@@ -1200,7 +1252,9 @@ def inbound_lead():
         "first_name": key[0], "last_name": key[1], "domain": key[2], "email": email or None,
         "phone": phone or None, "status": status, "pipeline": pipeline, "tags": ",".join(tags),
         "channels": [{"channel": c, "handle": h, "url": u} for c, h, u in ids
-                     if c not in ("email", "phone") and not h.startswith("id:")]}})
+                     if c not in ("email", "phone") and not h.startswith("id:")],
+        "score": snap["score"], "temp": snap["temp"], "lead_id": snap["lead_id"]},
+        "became_hot": became_hot, "app_url": request.host_url.rstrip("/")})
 
 
 @app.post("/api/leads/find-email")
@@ -1233,8 +1287,11 @@ def find_email_for_lead():
         conn.execute("INSERT OR REPLACE INTO lead_channels VALUES (?,?,?,?,?,?,?)",
                      ("email", person["email"], *new_key, "", datetime.now().isoformat(timespec="seconds")))
         conn.commit()
+        snap = lead_snapshot(conn, new_key)
     finally:
         conn.close()
+    if not _from_token():
+        push_lead_event("lead.updated", snap)
     return jsonify({"email": person["email"], "status": status, "source": source, "log": "\n".join(logs),
                     "first_name": new_key[0], "last_name": new_key[1], "domain": new_key[2]})
 

@@ -7,7 +7,7 @@ Env (ya UI se, encrypted DB mein):
     RESEND_API_KEY   re_...
     RESEND_FROM      "LeadFinder <alerts@yourdomain.com>"  (domain Resend mein verified ho)
     NOTIFY_EMAIL     alerts kis ko jaayein (comma separated)
-    NOTIFY_EVENTS    "exhausted,job_done,job_paused" (default sab)
+    NOTIFY_EVENTS    "exhausted,job_done,job_paused,inbound" (default sab)
 """
 import html
 import os
@@ -20,7 +20,7 @@ import lead_pipeline as lp
 
 RESEND_URL = "https://api.resend.com/emails"
 TIMEOUT = 15
-ALL_EVENTS = ("exhausted", "job_done", "job_paused")
+ALL_EVENTS = ("exhausted", "job_done", "job_paused", "inbound")
 NAMES = {"leadocean": "LeadOcean", "apollo": "Apollo", "prospeo": "Prospeo", "hunter": "Hunter"}
 
 

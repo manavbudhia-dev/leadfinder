@@ -25,6 +25,7 @@ import hmac
 import io
 import json
 import os
+import re
 import secrets
 import threading
 import time
@@ -49,7 +50,7 @@ import sheets
 import throttle
 
 app = Flask(__name__, static_folder="static", static_url_path="")
-APP_VERSION = "2026.12.10-leadocean"
+APP_VERSION = "2026.12.13-ui"
 app.config["SECRET_KEY"] = os.getenv("SECRET_KEY") or os.urandom(32)
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
@@ -69,7 +70,7 @@ EXTRA_SCHEMA = """
 CREATE TABLE IF NOT EXISTS lead_meta (
     first_name TEXT, last_name TEXT, domain TEXT,
     pipeline TEXT DEFAULT '', tags TEXT DEFAULT '', notes TEXT DEFAULT '',
-    updated_at TEXT, PRIMARY KEY (first_name, last_name, domain));
+    updated_at TEXT, score INTEGER, PRIMARY KEY (first_name, last_name, domain));
 CREATE TABLE IF NOT EXISTS api_tokens (
     id TEXT PRIMARY KEY, name TEXT, token_hash TEXT, created_at TEXT, last_used TEXT);
 CREATE TABLE IF NOT EXISTS schedules (
@@ -87,11 +88,61 @@ _login_fails = {}  # ip -> [count, locked_until_monotonic]
 _login_lock = threading.Lock()
 
 
+_meta_migrated = False
+
+
 def db():
+    global _meta_migrated
     with DB_LOCK:
         conn = lp.db()
-    conn.executescript(EXTRA_SCHEMA)
+        conn.executescript(EXTRA_SCHEMA + CHANNELS_SCHEMA)
+        if not _meta_migrated:
+            # Older databases have lead_meta without the score column.
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(lead_meta)")}
+            if "score" not in cols:
+                conn.execute("ALTER TABLE lead_meta ADD COLUMN score INTEGER")
+                conn.commit()
+            _meta_migrated = True
     return conn
+
+
+# ------------------------------------------------------------------ lead score
+# A lead's score (0-100) is set by hand (Hot / Warm / Cold) or by an inbound
+# source (website chat sends its own score); otherwise it is worked out from
+# what we know: a verified email, how far along the pipeline it is, inbound.
+STATUS_POINTS = {"valid": 40, "phone": 30, "risky": 20, "social": 15}
+STAGE_POINTS = {"contacted": 10, "interested": 35, "replied": 45}
+TEMP_SCORE = {"hot": 85, "warm": 55, "cold": 20}
+
+
+def auto_score(row):
+    if row.get("pipeline") == "closed":
+        return 100
+    pts = STATUS_POINTS.get(row.get("status"), 0) + STAGE_POINTS.get(row.get("pipeline"), 0)
+    if "inbound" in [t.strip() for t in (row.get("tags") or "").split(",")]:
+        pts += 15
+    return min(100, pts)
+
+
+def score_temp(score):
+    return "hot" if score >= 70 else "warm" if score >= 40 else "cold"
+
+
+def add_score(row):
+    manual = row.pop("score_set", None)
+    row["score_auto"] = manual is None
+    row["score"] = auto_score(row) if manual is None else max(0, min(100, int(manual)))
+    row["temp"] = score_temp(row["score"])
+    return row
+
+
+def lead_key(body):
+    """(first, last, domain) of a lead from a request body. Last name may be empty
+    (inbound leads with one name), first name and domain may not."""
+    first = str(body.get("first_name", "")).strip()
+    last = str(body.get("last_name", "")).strip()
+    domain = clean_domain(body.get("domain", ""))
+    return (first, last, domain) if first and domain else None
 
 
 auth_enabled = auth.auth_enabled
@@ -127,7 +178,7 @@ def require_login():
     if request.path.startswith("/api/") and _bearer_token_ok():
         return None
     if request.path.startswith("/api/"):
-        return jsonify({"error": "Login zaruri hai.", "login": True}), 401
+        return jsonify({"error": "Please sign in.", "login": True}), 401
     return redirect("/login")
 
 
@@ -150,9 +201,9 @@ def pattern_first():
 
 def keys_ready():
     if not (os.getenv("REOON_API_KEY") or os.getenv("LEADOCEAN_API_KEY")):
-        return "Pehle LeadOcean key daalo (ya Reoon key, verification ke liye)."
+        return "Add your LeadOcean key (or a Reoon key) on the API keys page first."
     if not pattern_enabled() and not any(os.getenv(env) for _, _, env, _ in lp.PROVIDERS):
-        return "Kam se kam ek finder (LeadOcean / Apollo / Prospeo / Hunter) ki key daalo, ya pattern-guess on karo."
+        return "Add at least one source key (LeadOcean, Apollo, Prospeo or Hunter) on the API keys page."
     return None
 
 
@@ -202,11 +253,12 @@ def save_lead(conn, first, last, domain, email, status, source):
 def process_lead(conn, first, last, domain):
     """Cache -> free pattern-guess -> paid waterfall -> save -> webhook."""
     cached = conn.execute(
-        "SELECT email, status, source FROM leads WHERE first_name=? AND last_name=? AND domain=? AND status='valid'",
+        "SELECT email, status, source FROM leads WHERE lower(first_name)=lower(?) AND lower(last_name)=lower(?) "
+        "AND domain=? AND status='valid'",
         (first, last, domain),
     ).fetchone()
     if cached:
-        return cached["email"], cached["status"], cached["source"], "Pehle se mil chuka tha, credit kharch nahi hua."
+        return cached["email"], cached["status"], cached["source"], "Already found earlier, so no credits were used."
 
     log = io.StringIO()
     email = status = source = None
@@ -253,7 +305,7 @@ def reverify_row(conn, row):
     ).fetchone()
     email = (row.get("email_in") or (lead["email"] if lead else "") or "").strip()
     if not email:
-        return "", "not_found", "", "Re-verify ke liye email nahi tha."
+        return "", "not_found", "", "There was no email to re-check."
     st = lp.verify(email)
     if st in lp.VALID:
         status = "valid"
@@ -278,7 +330,7 @@ def pause_check(conn):
         return None  # guesses chalte rehte hain, Reoon credits alag hain
     configured = [name for name, _, env, _ in lp.PROVIDERS if os.getenv(env)]
     if configured and not any(lp.has_quota(conn, n) for n in configured):
-        return "Sab finder credits khatam — job paused. Reset ke baad Resume karo."
+        return "All source credits are used up, so the job is paused. Press Resume after they reset."
     return None
 
 
@@ -290,7 +342,7 @@ def run_schedule(schedule_id):
     finally:
         conn.close()
     if s is None:
-        return None, "Schedule nahi mila."
+        return None, "Schedule not found."
     try:
         r = requests.get(s["csv_url"], timeout=60)
         r.raise_for_status()
@@ -298,7 +350,7 @@ def run_schedule(schedule_id):
     except (requests.RequestException, ValueError) as exc:
         return None, f"CSV fetch/parse fail: {exc}"
     if not rows:
-        return None, "CSV khali hai."
+        return None, "The CSV file is empty."
     job_id = jobs.create_job("batch", rows, f"schedule:{s['name']}")
     conn = db()
     try:
@@ -403,7 +455,7 @@ def login():
         count, locked_until = _login_fails.get(ip, (0, 0.0))
         if time.monotonic() < locked_until:
             wait = int(locked_until - time.monotonic())
-            return jsonify({"error": f"Bahut zyada galat attempts. {wait}s baad try karo."}), 429
+            return jsonify({"error": f"Too many wrong attempts. Try again in {wait}s."}), 429
     body = request.get_json(silent=True) or {}
     password = str(body.get("password", ""))
     if hmac.compare_digest(password.encode(), os.environ["APP_PASSWORD"].encode()):
@@ -420,7 +472,7 @@ def login():
         locked = time.monotonic() + LOGIN_LOCKOUT_SECONDS if count >= LOGIN_MAX_FAILS else locked_until
         _login_fails[ip] = (count, locked)
     time.sleep(1)  # brute force slow karo
-    return jsonify({"error": "Galat password."}), 401
+    return jsonify({"error": "Wrong password."}), 401
 
 
 NOTIF_STATES = ("read", "dismissed")
@@ -550,6 +602,7 @@ def get_settings():
                    "to": os.getenv("NOTIFY_EMAIL", ""),
                    "events": [e for e in notify.ALL_EVENTS if notify.event_enabled(e)]},
         "webhook_set": bool(os.getenv("WEBHOOK_URL", "").strip()),
+        "leads_hook_set": bool(os.getenv("LEADS_HOOK_URL", "").strip()),
         "outreach": {
             "provider": os.getenv("OUTREACH_PROVIDER", "instantly"),
             "campaign": os.getenv("OUTREACH_CAMPAIGN", ""),
@@ -577,7 +630,7 @@ def save_settings():
             try:
                 n = max(0, int(body["limits"][name]))
             except (TypeError, ValueError):
-                return jsonify({"error": f"{name} limit ek number hona chahiye."}), 400
+                return jsonify({"error": f"{name} limit must be a number."}), 400
             os.environ[limit_env] = str(n)
             persisted[limit_env] = str(n)
     if "provider_order" in body:
@@ -596,7 +649,7 @@ def save_settings():
     if "api_key" in nc:
         val = str(nc["api_key"]).strip()
         if val and not val.startswith("re_"):
-            return jsonify({"error": "Resend API key re_ se shuru hoti hai."}), 400
+            return jsonify({"error": "A Resend API key starts with re_."}), 400
         if val:
             os.environ["RESEND_API_KEY"] = val
         else:
@@ -605,13 +658,13 @@ def save_settings():
     if "from" in nc:
         val = str(nc["from"]).strip()
         if val and "@" not in val:
-            return jsonify({"error": "From address mein email hona chahiye, e.g. LeadFinder <alerts@yourdomain.com>."}), 400
+            return jsonify({"error": "The From address needs an email, e.g. LeadFinder <alerts@yourdomain.com>."}), 400
         os.environ["RESEND_FROM"] = val
         persisted["RESEND_FROM"] = val
     if "to" in nc:
         val = ",".join(x.strip() for x in str(nc["to"]).split(",") if x.strip())
         if any("@" not in x for x in val.split(",") if x):
-            return jsonify({"error": "Alert emails comma se alag valid addresses hone chahiye."}), 400
+            return jsonify({"error": "Alert emails must be valid addresses separated by commas."}), 400
         os.environ["NOTIFY_EMAIL"] = val
         persisted["NOTIFY_EMAIL"] = val
     if "events" in nc:
@@ -628,16 +681,25 @@ def save_settings():
     if "webhook_url" in body:
         url = str(body["webhook_url"]).strip()
         if url and not url.startswith(("http://", "https://")):
-            return jsonify({"error": "Webhook URL http(s):// se shuru hona chahiye."}), 400
+            return jsonify({"error": "The webhook URL must start with http:// or https://."}), 400
         if url:
             os.environ["WEBHOOK_URL"] = url
         else:
             os.environ.pop("WEBHOOK_URL", None)
         persisted["WEBHOOK_URL"] = url
+    if "leads_hook_url" in body:  # the n8n Lead Router (set by Autopilot's one-click setup)
+        url = str(body["leads_hook_url"] or "").strip()
+        if url and not url.startswith(("http://", "https://")):
+            return jsonify({"error": "The Lead Router URL must start with https://."}), 400
+        if url:
+            os.environ["LEADS_HOOK_URL"] = url
+        else:
+            os.environ.pop("LEADS_HOOK_URL", None)
+        persisted["LEADS_HOOK_URL"] = url
     oc = body.get("outreach", {})
     if "provider" in oc:
         if oc["provider"] not in ("instantly", "smartlead", "lemlist"):
-            return jsonify({"error": "Outreach provider instantly/smartlead/lemlist hona chahiye."}), 400
+            return jsonify({"error": "Platform must be Instantly, Smartlead or lemlist."}), 400
         os.environ["OUTREACH_PROVIDER"] = oc["provider"]
         persisted["OUTREACH_PROVIDER"] = oc["provider"]
     if "enabled" in oc:
@@ -672,11 +734,11 @@ def find_one():
 
     if linkedin_url:
         if not linkedin_url.startswith(("http://", "https://")):
-            return jsonify({"error": "LinkedIn URL http(s):// se shuru hona chahiye."}), 400
+            return jsonify({"error": "The LinkedIn URL must start with https://."}), 400
         if not any(os.getenv(env) for env in linkedin.LOOKUP_KEYS):
-            return jsonify({"error": "LinkedIn lookup ke liye LeadOcean, Apollo ya Prospeo key chahiye."}), 400
+            return jsonify({"error": "LinkedIn search needs a LeadOcean, Apollo or Prospeo key (API keys page)."}), 400
         if not (os.getenv("REOON_API_KEY") or os.getenv("LEADOCEAN_API_KEY")):
-            return jsonify({"error": "Reoon key set nahi hai."}), 400
+            return jsonify({"error": "Add your Reoon key first (API keys page)."}), 400
         conn = db()
         try:
             person, status, source, logs = linkedin.find_by_linkedin(conn, linkedin_url)
@@ -696,16 +758,23 @@ def find_one():
     last = str(body.get("last_name", "")).strip()
     domain = clean_domain(body.get("domain", ""))
     if not (first and last and domain):
-        return jsonify({"error": "Teeno boxes bharo (ya LinkedIn URL daalo)."}), 400
+        return jsonify({"error": "Fill in first name, last name and company website (or paste a LinkedIn URL)."}), 400
     err = keys_ready()
     if err:
         return jsonify({"error": err}), 400
     conn = db()
     try:
         email, status, source, log = process_lead(conn, first, last, domain)
+        saved = conn.execute(
+            "SELECT first_name, last_name FROM leads WHERE lower(first_name)=lower(?) AND lower(last_name)=lower(?) "
+            "AND domain=? ORDER BY (first_name=? AND last_name=?) DESC, found_at DESC LIMIT 1",
+            (first, last, domain, first, last)).fetchone()
     finally:
         conn.close()
-    return jsonify({"email": email, "status": status, "source": source, "log": log})
+    if saved:
+        first, last = saved["first_name"], saved["last_name"]
+    return jsonify({"email": email, "status": status, "source": source, "log": log,
+                    "first_name": first, "last_name": last, "domain": domain})
 
 
 # ------------------------------------------------------------------ batch jobs
@@ -722,13 +791,13 @@ def parse_csv_rows(text):
 def create_batch_job():
     up = request.files.get("file")
     if up is None:
-        return jsonify({"error": "CSV file nahi mili."}), 400
+        return jsonify({"error": "No CSV file was uploaded."}), 400
     try:
         rows = parse_csv_rows(up.read().decode("utf-8-sig"))
     except (ValueError, UnicodeDecodeError) as exc:
         return jsonify({"error": str(exc) or "CSV padhi nahi ja saki."}), 400
     if not rows:
-        return jsonify({"error": "CSV khali hai."}), 400
+        return jsonify({"error": "The CSV file is empty."}), 400
     err = keys_ready()
     if err:
         return jsonify({"error": err}), 400
@@ -746,7 +815,7 @@ def list_jobs():
 def get_job(job_id):
     job = jobs.get_job(job_id)
     if job is None:
-        return jsonify({"error": "Job nahi mila."}), 404
+        return jsonify({"error": "Job not found."}), 404
     return jsonify(job)
 
 
@@ -754,15 +823,15 @@ def get_job(job_id):
 def resume_job(job_id):
     body = request.get_json(silent=True) or {}
     if not jobs.resume_job(job_id, include_not_found=bool(body.get("include_not_found"))):
-        return jsonify({"error": "Job nahi mila."}), 404
+        return jsonify({"error": "Job not found."}), 404
     jobs.ensure_worker(job_process, pause_check, on_job_done)
     return jsonify({"ok": True})
 
 
 # ------------------------------------------------------------------ history + CRM
-def history_rows(q, status, pipeline=""):
+def history_rows(q, status, pipeline="", temp="", limit=0, channel=""):
     sql = ("SELECT l.*, COALESCE(m.pipeline,'') pipeline, COALESCE(m.tags,'') tags, "
-           "COALESCE(m.notes,'') notes FROM leads l LEFT JOIN lead_meta m "
+           "COALESCE(m.notes,'') notes, m.score score_set FROM leads l LEFT JOIN lead_meta m "
            "ON l.first_name=m.first_name AND l.last_name=m.last_name AND l.domain=m.domain WHERE 1=1")
     params = []
     if status:
@@ -770,33 +839,58 @@ def history_rows(q, status, pipeline=""):
         params.append(status)
     if pipeline:
         sql += " AND COALESCE(m.pipeline,'')=?"
-        params.append(pipeline)
+        params.append("" if pipeline == "none" else pipeline)
+    if channel == "website":
+        sql += " AND l.source LIKE 'website%'"
+    elif channel == "finder":
+        sql += " AND l.source IN ('leadocean','apollo','prospeo','hunter','pattern','cache','')"
+    elif channel in ("instagram", "whatsapp", "linkedin"):
+        sql += (" AND (l.source=? OR EXISTS (SELECT 1 FROM lead_channels c WHERE c.channel=? AND "
+                "c.first_name=l.first_name AND c.last_name=l.last_name AND c.domain=l.domain))")
+        params += [channel, channel]
     if q:
-        sql += " AND (l.first_name LIKE ? OR l.last_name LIKE ? OR l.domain LIKE ? OR l.email LIKE ? OR m.tags LIKE ?)"
-        params += [f"%{q}%"] * 5
+        sql += (" AND (l.first_name LIKE ? OR l.last_name LIKE ? OR l.domain LIKE ? OR l.email LIKE ? "
+                "OR m.tags LIKE ? OR (l.first_name || ' ' || l.last_name) LIKE ?)")
+        params += [f"%{q}%"] * 6
     sql += " ORDER BY l.found_at DESC"
     conn = db()
     try:
-        return [dict(r) for r in conn.execute(sql, params)]
+        rows = [add_score(dict(r)) for r in conn.execute(sql, params)]
+        chans = lead_channels(conn)
+        for r in rows:
+            r["channels"] = chans.get((r["first_name"], r["last_name"], r["domain"]), [])
     finally:
         conn.close()
+    if temp in TEMP_SCORE:
+        rows = [r for r in rows if r["temp"] == temp]
+    return rows[:limit] if limit > 0 else rows
+
+
+def _int_arg(name, default=0):
+    try:
+        return max(0, int(request.args.get(name, default)))
+    except (TypeError, ValueError):
+        return default
 
 
 @app.get("/api/history")
 def history():
     return jsonify(history_rows(request.args.get("q", "").strip(),
                                 request.args.get("status", "").strip(),
-                                request.args.get("pipeline", "").strip()))
+                                request.args.get("pipeline", "").strip(),
+                                request.args.get("temp", "").strip(),
+                                _int_arg("limit"), request.args.get("channel", "").strip()))
 
 
 @app.get("/api/history/export")
 def history_export():
     rows = history_rows(request.args.get("q", "").strip(),
                         request.args.get("status", "").strip(),
-                        request.args.get("pipeline", "").strip())
+                        request.args.get("pipeline", "").strip(),
+                        request.args.get("temp", "").strip(), 0, request.args.get("channel", "").strip())
     out = io.StringIO()
     fields = ["first_name", "last_name", "domain", "email", "status", "source", "found_at",
-              "pipeline", "tags", "notes"]
+              "pipeline", "score", "tags", "notes"]
     w = csv.DictWriter(out, fieldnames=fields, extrasaction="ignore")
     w.writeheader()
     w.writerows(rows)
@@ -808,127 +902,408 @@ def history_export():
 
 @app.post("/api/leads/meta")
 def update_meta():
+    """Change a lead's stage, tags, notes or score. Only the fields sent change."""
     body = request.get_json(silent=True) or {}
-    first = str(body.get("first_name", "")).strip()
-    last = str(body.get("last_name", "")).strip()
-    domain = clean_domain(body.get("domain", ""))
-    if not (first and last and domain):
-        return jsonify({"error": "Lead identify karne ke liye naam + domain chahiye."}), 400
-    pipeline = str(body.get("pipeline", "")).strip()
-    if pipeline not in PIPELINE_VALUES:
-        return jsonify({"error": f"Pipeline value in mein se honi chahiye: {sorted(PIPELINE_VALUES)}"}), 400
+    key = lead_key(body)
+    if key is None:
+        return jsonify({"error": "Lead not found: name and company are needed."}), 400
     conn = db()
     try:
-        conn.execute("INSERT OR REPLACE INTO lead_meta VALUES (?,?,?,?,?,?,?)",
-                     (first, last, domain, pipeline, str(body.get("tags", "")),
-                      str(body.get("notes", "")), datetime.now().isoformat(timespec="seconds")))
+        old = conn.execute("SELECT * FROM lead_meta WHERE first_name=? AND last_name=? AND domain=?",
+                           key).fetchone()
+        cur = {"pipeline": "", "tags": "", "notes": "", "score": None, **(dict(old) if old else {})}
+        if "pipeline" in body:
+            pipeline = str(body.get("pipeline") or "").strip()
+            if pipeline not in PIPELINE_VALUES:
+                return jsonify({"error": f"Stage must be one of: {', '.join(v or 'new' for v in sorted(PIPELINE_VALUES))}"}), 400
+            cur["pipeline"] = pipeline
+        if "tags" in body:
+            cur["tags"] = ",".join(t.strip() for t in str(body.get("tags") or "").split(",") if t.strip())[:500]
+        if "notes" in body:
+            cur["notes"] = str(body.get("notes") or "")[:5000]
+        if "score" in body:
+            raw = body.get("score")
+            if raw in (None, "", "auto"):
+                cur["score"] = None
+            elif str(raw) in TEMP_SCORE:
+                cur["score"] = TEMP_SCORE[str(raw)]
+            else:
+                try:
+                    cur["score"] = max(0, min(100, int(raw)))
+                except (TypeError, ValueError):
+                    return jsonify({"error": "Score must be 0-100, hot, warm, cold or auto."}), 400
+        save_meta(conn, key, cur["pipeline"], cur["tags"], cur["notes"], cur["score"])
+        conn.commit()
+        lead = conn.execute(
+            "SELECT l.*, m.pipeline, m.tags, m.notes, m.score score_set FROM leads l LEFT JOIN lead_meta m "
+            "ON l.first_name=m.first_name AND l.last_name=m.last_name AND l.domain=m.domain "
+            "WHERE l.first_name=? AND l.last_name=? AND l.domain=?", key).fetchone()
+    finally:
+        conn.close()
+    return jsonify({"ok": True, "lead": add_score(dict(lead)) if lead else None})
+
+
+def save_meta(conn, key, pipeline, tags, notes, score):
+    conn.execute(
+        "INSERT INTO lead_meta (first_name, last_name, domain, pipeline, tags, notes, updated_at, score) "
+        "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(first_name, last_name, domain) DO UPDATE SET "
+        "pipeline=excluded.pipeline, tags=excluded.tags, notes=excluded.notes, "
+        "updated_at=excluded.updated_at, score=excluded.score",
+        (*key, pipeline, tags, notes, datetime.now().isoformat(timespec="seconds"), score))
+
+
+@app.post("/api/leads/delete")
+def delete_leads():
+    """Delete leads (and their stage, tags, notes). Body: {"leads": [{first_name, last_name, domain}]}.
+    Also accepts a text/plain body so the page can send it with navigator.sendBeacon."""
+    body = request.get_json(force=True, silent=True) or {}
+    items = body.get("leads") if isinstance(body.get("leads"), list) else []
+    keys = {k for k in (lead_key(x) for x in items[:5000] if isinstance(x, dict)) if k}
+    if not keys:
+        return jsonify({"error": "Choose at least one lead to delete."}), 400
+    conn = db()
+    try:
+        deleted = 0
+        for key in keys:
+            deleted += conn.execute(
+                "DELETE FROM leads WHERE first_name=? AND last_name=? AND domain=?", key).rowcount
+            conn.execute("DELETE FROM lead_meta WHERE first_name=? AND last_name=? AND domain=?", key)
+            conn.execute("DELETE FROM lead_channels WHERE first_name=? AND last_name=? AND domain=?", key)
         conn.commit()
     finally:
         conn.close()
-    return jsonify({"ok": True})
+    return jsonify({"ok": True, "deleted": deleted})
 
 
-INBOUND_EMAIL_RE = __import__("re").compile(r"^[\w.+'-]+@[\w-]+(\.[\w-]+)+$")
+@app.get("/api/leads/lookup")
+def lookup_lead():
+    """Is this person already saved? Used while typing, so it never spends credits."""
+    key = lead_key({"first_name": request.args.get("first", ""), "last_name": request.args.get("last", ""),
+                    "domain": request.args.get("domain", "")})
+    if key is None or "." not in key[2]:
+        return jsonify({"found": False})
+    conn = db()
+    try:
+        row = conn.execute(
+            "SELECT * FROM leads WHERE lower(first_name)=lower(?) AND lower(last_name)=lower(?) AND domain=?",
+            key).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return jsonify({"found": False})
+    return jsonify({"found": True, "lead": dict(row)})
+
+
+INBOUND_EMAIL_RE = re.compile(r"^[\w.+'-]+@[\w-]+(\.[\w-]+)+$")
+EMAIL_IN_TEXT_RE = re.compile(r"[\w.+'-]+@[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}", re.I)
+CHANNELS = ("instagram", "whatsapp", "linkedin", "website")
+STAGE_ORDER = ["", "contacted", "interested", "replied", "closed"]
+CHANNELS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS lead_channels (
+    channel TEXT, handle TEXT, first_name TEXT, last_name TEXT, domain TEXT,
+    profile_url TEXT, updated_at TEXT, PRIMARY KEY (channel, handle));
+CREATE INDEX IF NOT EXISTS idx_lead_channels_lead ON lead_channels(first_name, last_name, domain);
+"""
 
 
 def _clip(value, n):
     return str(value or "").strip()[:n]
 
 
+def _digits(value):
+    return "".join(ch for ch in str(value or "") if ch.isdigit())
+
+
+def linkedin_handle(url):
+    """'https://www.linkedin.com/in/Priya-S/?x=1' -> 'in/priya-s' (also company/ and sales/lead links)."""
+    m = re.search(r"linkedin\.com/((?:in|company|pub|sales/lead)/[^/?#\s]+)", str(url or ""), re.I)
+    return m.group(1).rstrip("/").lower() if m else ""
+
+
+def profile_url(channel, handle):
+    if channel == "instagram":
+        return "" if handle.startswith("id:") else f"https://www.instagram.com/{handle}/"
+    if channel == "whatsapp":
+        return f"https://wa.me/{handle}"
+    if channel == "linkedin":
+        return f"https://www.linkedin.com/{handle}/"
+    return ""
+
+
+def channel_ids(body, email, phone):
+    """Every identity this request carries: [(channel, handle, profile_url)]."""
+    ids = []
+    ig = _clip(body.get("instagram"), 60).lstrip("@").lower()
+    if ig and re.fullmatch(r"[a-z0-9._]{1,30}", ig):
+        ids.append(("instagram", ig))
+    ig_id = _clip(body.get("instagram_id"), 40)
+    if ig_id and ig_id.isdigit():
+        ids.append(("instagram", "id:" + ig_id))
+    wa = _digits(body.get("whatsapp"))
+    if len(wa) >= 8:
+        ids.append(("whatsapp", wa))
+    li = linkedin_handle(body.get("linkedin_url"))
+    if li:
+        ids.append(("linkedin", li))
+    if phone and len(phone.lstrip("+")) >= 8:
+        ids.append(("phone", _digits(phone)))
+    if email:
+        ids.append(("email", email))
+    return [(c, h, profile_url(c, h)) for c, h in ids]
+
+
+def lead_channels(conn, keys=None):
+    """{lead key: [{channel, handle, url}]} for the given keys (all when None)."""
+    out = {}
+    for r in conn.execute("SELECT * FROM lead_channels WHERE channel NOT IN ('email','phone') AND handle NOT LIKE 'id:%' ORDER BY channel"):
+        k = (r["first_name"], r["last_name"], r["domain"])
+        if keys is None or k in keys:
+            out.setdefault(k, []).append({"channel": r["channel"], "handle": r["handle"], "url": r["profile_url"] or ""})
+    return out
+
+
+def rekey_lead(conn, old, new):
+    """Move a lead (and its stage, notes and channels) to a new (first, last, domain) key.
+    If a lead already sits at the new key the two are merged: the newer email wins, notes are joined."""
+    if old == new:
+        return
+    src = conn.execute("SELECT * FROM leads WHERE first_name=? AND last_name=? AND domain=?", old).fetchone()
+    dst = conn.execute("SELECT * FROM leads WHERE first_name=? AND last_name=? AND domain=?", new).fetchone()
+    if src and not dst:
+        conn.execute("UPDATE leads SET first_name=?, last_name=?, domain=? WHERE first_name=? AND last_name=? AND domain=?",
+                     (*new, *old))
+    elif src:
+        conn.execute("DELETE FROM leads WHERE first_name=? AND last_name=? AND domain=?", old)
+    m_old = conn.execute("SELECT * FROM lead_meta WHERE first_name=? AND last_name=? AND domain=?", old).fetchone()
+    m_new = conn.execute("SELECT * FROM lead_meta WHERE first_name=? AND last_name=? AND domain=?", new).fetchone()
+    if m_old:
+        if m_new:
+            tags = list(dict.fromkeys(t for t in f"{m_new['tags']},{m_old['tags']}".split(",") if t.strip()))
+            notes = "\n".join(x for x in (m_new["notes"], m_old["notes"]) if x)[:5000]
+            stage = max(m_new["pipeline"] or "", m_old["pipeline"] or "", key=lambda s: STAGE_ORDER.index(s) if s in STAGE_ORDER else 0)
+            score = m_new["score"] if m_new["score"] is not None else m_old["score"]
+            save_meta(conn, new, stage, ",".join(tags), notes, score)
+            conn.execute("DELETE FROM lead_meta WHERE first_name=? AND last_name=? AND domain=?", old)
+        else:
+            conn.execute("UPDATE lead_meta SET first_name=?, last_name=?, domain=? WHERE first_name=? AND last_name=? AND domain=?",
+                         (*new, *old))
+    conn.execute("UPDATE lead_channels SET first_name=?, last_name=?, domain=? WHERE first_name=? AND last_name=? AND domain=?",
+                 (*new, *old))
+
+
+def lead_snapshot(conn, key):
+    """One lead as the Lead Router sees it: row + stage/notes + score + handles + a stable id."""
+    r = conn.execute(
+        "SELECT l.*, COALESCE(m.pipeline,'') pipeline, COALESCE(m.tags,'') tags, COALESCE(m.notes,'') notes, "
+        "m.score score_set FROM leads l LEFT JOIN lead_meta m ON l.first_name=m.first_name AND "
+        "l.last_name=m.last_name AND l.domain=m.domain WHERE l.first_name=? AND l.last_name=? AND l.domain=?", key).fetchone()
+    if r is None:
+        return None
+    lead = add_score(dict(r))
+    lead["channels"] = lead_channels(conn, {key}).get(key, [])
+    first = lead["channels"][0] if lead["channels"] else None
+    # Stays the same when a LinkedIn lead later moves to its company domain, so a sheet row is updated, not duplicated.
+    lead["lead_id"] = f"{first['channel']}:{first['handle']}" if first else (lead["email"] or "|".join(key))
+    return lead
+
+
+def push_lead_event(event, lead, became_hot=False):
+    """Tells the n8n Lead Router about a lead saved here (LinkedIn bookmark, email found). Background, best effort."""
+    url = os.getenv("LEADS_HOOK_URL", "").strip()
+    if not url or lead is None:
+        return
+
+    def send():
+        try:
+            requests.post(url, json={"event": event, "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                                     "lead": lead, "became_hot": became_hot,
+                                     "app_url": request_root}, timeout=10)
+        except requests.RequestException:
+            pass
+    request_root = request.host_url.rstrip("/") if request else ""
+    threading.Thread(target=send, daemon=True).start()
+
+
+def _from_token():
+    return request.headers.get("Authorization", "").startswith("Bearer ")
+
+
 @app.post("/api/leads/inbound")
 def inbound_lead():
-    """A visitor who asked to be contacted (website chat, form, n8n).
+    """A person who reached out: website chat, a form, n8n, Instagram, WhatsApp or a saved LinkedIn profile.
 
-    Body: email and/or phone (one required), name, company, score (0-100), page,
-    summary, recording_url, chat_url, source (default "website-chat").
-    The lead is saved (verified with Reoon when a key is set) and marked
-    pipeline "interested" with an "inbound" tag; details go to its notes.
+    Body (at least one of email, phone, instagram, whatsapp, linkedin_url):
+      email, phone, name, company, score (0-100), page, summary (or text), recording_url, chat_url,
+      source (default "website-chat"), channel (instagram | whatsapp | linkedin | website),
+      instagram (username), instagram_id, whatsapp (number), linkedin_url, headline,
+      stage ("new", "contacted", "interested", ...; default "interested"; never moves a lead backwards).
+    The same person is recognised again by any of these, so a later email or phone joins the same lead.
+    No LeadOcean / Apollo credits are spent; an email is checked with Reoon when a key is set.
     """
     body = request.get_json(silent=True) or {}
+    text = _clip(body.get("summary") or body.get("text") or body.get("message"), 1000)
     email = _clip(body.get("email"), 254).lower()
-    phone = "".join(ch for ch in _clip(body.get("phone"), 32) if ch.isdigit() or ch == "+")
     if email and not INBOUND_EMAIL_RE.match(email):
-        return jsonify({"error": "Email sahi format mein nahi hai."}), 400
-    if not email and len(phone.lstrip("+")) < 8:
-        return jsonify({"error": "Email ya phone chahiye."}), 400
-
+        return jsonify({"error": "The email address is not valid."}), 400
+    if not email and text:  # someone typed their email in a DM
+        m = EMAIL_IN_TEXT_RE.search(text)
+        email = m.group(0).lower() if m and INBOUND_EMAIL_RE.match(m.group(0)) else ""
+    phone = "".join(ch for ch in _clip(body.get("phone"), 32) if ch.isdigit() or ch == "+")
+    channel = _clip(body.get("channel"), 20).lower()
+    if channel not in CHANNELS:
+        channel = "website"
+    ids = channel_ids(body, email, phone)
+    if not ids:
+        if phone:
+            return jsonify({"error": "The phone number is too short."}), 400
+        return jsonify({"error": "An email, phone, Instagram, WhatsApp or LinkedIn contact is needed."}), 400
+    source = _clip(body.get("source"), 40) or ("website-chat" if channel == "website" else channel)
+    stage_in = _clip(body.get("stage"), 20).lower()
+    stage_in = "" if stage_in == "new" else stage_in if stage_in in PIPELINE_VALUES - {""} else "interested"
     name = " ".join(_clip(body.get("name"), 120).split())
-    if email:
-        local, domain = email.split("@", 1)
-    else:
-        local, domain = phone, "phone"
-    if name:
-        first, _, last = name.partition(" ")
-    else:
-        first, last = local, ""
-    source = _clip(body.get("source"), 40) or "website-chat"
-    try:
-        score = max(0, min(100, int(body.get("score", 0))))
-    except (TypeError, ValueError):
-        score = 0
+    now = datetime.now().isoformat(timespec="seconds")
 
     conn = db()
     try:
-        existing = conn.execute(
-            "SELECT * FROM leads WHERE first_name=? AND last_name=? AND domain=?", (first, last, domain)
-        ).fetchone()
-        created = existing is None
-        if email:
-            if existing and existing["email"] == email and existing["status"] in ("valid", "risky"):
-                status = existing["status"]
+        # 1. Someone we already know by any of their handles, or by email?
+        key = None
+        for ch, handle, _url in ids:
+            r = conn.execute("SELECT first_name, last_name, domain FROM lead_channels WHERE channel=? AND handle=?",
+                             (ch, handle)).fetchone()
+            if r and conn.execute("SELECT 1 FROM leads WHERE first_name=? AND last_name=? AND domain=?", tuple(r)).fetchone():
+                key = tuple(r)
+                break
+        if key is None and email:
+            r = conn.execute("SELECT first_name, last_name, domain FROM leads WHERE email=? LIMIT 1", (email,)).fetchone()
+            key = tuple(r) if r else None
+        # 2. A new lead: keyed by email domain, else by the channel handle (so two "Priya"s never collide).
+        if key is None:
+            primary = next((i for i in ids if i[0] in ("instagram", "whatsapp", "linkedin")), None)
+            if email:
+                local, domain = email.split("@", 1)
+            elif primary:
+                local, domain = primary[1].split("/")[-1].removeprefix("id:"), f"{primary[0]}:{primary[1]}"
             else:
-                st = lp.verify(email)
-                status = "valid" if st in lp.VALID else "risky" if st in lp.RISKY or st == "unknown" else "invalid"
-        else:
-            status = "phone"
-        conn.execute("INSERT OR REPLACE INTO leads VALUES (?,?,?,?,?,?,?)",
-                     (first, last, domain, email or None, status, source,
-                      datetime.now().isoformat(timespec="seconds")))
+                local, domain = phone, "phone:" + _digits(phone)
+            first, _, last = name.partition(" ") if name else (local, "", "")
+            key = (first, last, domain)
+        existing = conn.execute("SELECT * FROM leads WHERE first_name=? AND last_name=? AND domain=?", key).fetchone()
+        created = existing is None
+        was_hot = bool(existing) and lead_snapshot(conn, key)["temp"] == "hot"
 
-        meta = conn.execute(
-            "SELECT * FROM lead_meta WHERE first_name=? AND last_name=? AND domain=?", (first, last, domain)
-        ).fetchone()
+        # 3. Email and status
+        old_email = (existing["email"] if existing else "") or ""
+        if email and email == old_email and existing["status"] in ("valid", "risky"):
+            status = existing["status"]
+        elif email:
+            st = lp.verify(email)
+            status = "valid" if st in lp.VALID else "risky" if st in lp.RISKY or st == "unknown" else "invalid"
+        elif existing and old_email:
+            email, status = old_email, existing["status"]
+        else:
+            status = "phone" if (phone or any(c == "whatsapp" for c, _h, _u in ids)) else "social"
+        if existing:
+            conn.execute("UPDATE leads SET email=?, status=? WHERE first_name=? AND last_name=? AND domain=?",
+                         (email or None, status, *key))
+        else:
+            conn.execute("INSERT INTO leads VALUES (?,?,?,?,?,?,?)", (*key, email or None, status, source, now))
+        for ch, handle, url in ids:
+            conn.execute("INSERT OR REPLACE INTO lead_channels VALUES (?,?,?,?,?,?,?)", (ch, handle, *key, url, now))
+
+        # 4. Stage, tags, notes, score
+        meta = conn.execute("SELECT * FROM lead_meta WHERE first_name=? AND last_name=? AND domain=?", key).fetchone()
         tags = [t.strip() for t in ((meta["tags"] if meta else "") or "").split(",") if t.strip()]
-        for t in ("inbound", source):
-            if t not in tags:
+        for t in ("inbound", source, channel if channel != "website" else ""):
+            if t and t not in tags:
                 tags.append(t)
-        line = [f"[{datetime.now():%Y-%m-%d %H:%M}] {source} · score {score}"]
-        for label, key, n in (("phone", None, 0), ("company", "company", 120), ("page", "page", 300),
-                              ("summary", "summary", 1000), ("recording", "recording_url", 300),
-                              ("chat", "chat_url", 300)):
-            val = phone if label == "phone" else _clip(body.get(key), n)
+        try:
+            score = max(0, min(100, int(body.get("score", 0))))
+        except (TypeError, ValueError):
+            score = 0
+        line = [f"[{datetime.now():%Y-%m-%d %H:%M}] {source}" + (f" · score {score}" if "score" in body else "")]
+        handles = {c: h for c, h, _u in ids}
+        for label, val in (("instagram", "@" + handles["instagram"] if "instagram" in handles and not handles["instagram"].startswith("id:") else ""),
+                           ("whatsapp", "+" + handles["whatsapp"] if "whatsapp" in handles else ""),
+                           ("phone", phone), ("linkedin", profile_url("linkedin", handles["linkedin"]) if "linkedin" in handles else ""),
+                           ("headline", _clip(body.get("headline"), 200)), ("company", _clip(body.get("company"), 120)),
+                           ("page", _clip(body.get("page"), 300)), ("message" if channel in ("instagram", "whatsapp") else "summary", text),
+                           ("recording", _clip(body.get("recording_url"), 300)), ("chat", _clip(body.get("chat_url"), 300))):
             if val:
                 line.append(f"{label}: {val}")
         old_notes = (meta["notes"] if meta else "") or ""
         notes = (" | ".join(line) + ("\n" + old_notes if old_notes else ""))[:5000]
-        pipeline = meta["pipeline"] if meta and meta["pipeline"] in ("replied", "closed") else "interested"
-        conn.execute("INSERT OR REPLACE INTO lead_meta VALUES (?,?,?,?,?,?,?)",
-                     (first, last, domain, pipeline, ",".join(tags), notes,
-                      datetime.now().isoformat(timespec="seconds")))
+        old_stage = (meta["pipeline"] if meta else "") or ""
+        pipeline = max(old_stage, stage_in, key=lambda s: STAGE_ORDER.index(s) if s in STAGE_ORDER else 0)
+        old_score = meta["score"] if meta else None
+        save_meta(conn, key, pipeline, ",".join(tags), notes, score if "score" in body else old_score)
         conn.commit()
+        snap = lead_snapshot(conn, key)
     finally:
         conn.close()
+    became_hot = snap["temp"] == "hot" and not was_hot
+    if not _from_token():  # saved in this app (LinkedIn bookmark); token calls come from the router itself
+        push_lead_event("lead.inbound", snap, became_hot)
 
     if created:
-        who = name or email or phone
-        notify.alert("inbound", f"inbound-{domain}-{first}-{last}",
-                     f"LeadFinder: new website lead ({who})",
-                     [line[0], *(x for x in line[1:])])
+        who = name or email or phone or next((h for _c, h, _u in ids), "")
+        notify.alert("inbound", f"inbound-{key[2]}-{key[0]}-{key[1]}",
+                     f"LeadFinder: new {channel if channel != 'website' else 'website'} lead ({who})", line)
     return jsonify({"ok": True, "created": created, "lead": {
-        "first_name": first, "last_name": last, "domain": domain, "email": email or None,
-        "phone": phone or None, "status": status, "pipeline": pipeline, "tags": ",".join(tags)}})
+        "first_name": key[0], "last_name": key[1], "domain": key[2], "email": email or None,
+        "phone": phone or None, "status": status, "pipeline": pipeline, "tags": ",".join(tags),
+        "channels": [{"channel": c, "handle": h, "url": u} for c, h, u in ids
+                     if c not in ("email", "phone") and not h.startswith("id:")],
+        "score": snap["score"], "temp": snap["temp"], "lead_id": snap["lead_id"]},
+        "became_hot": became_hot, "app_url": request.host_url.rstrip("/")})
+
+
+@app.post("/api/leads/find-email")
+def find_email_for_lead():
+    """Find the work email of a saved lead through its LinkedIn profile (spends source credits).
+    The lead keeps its stage, notes and handles; it moves to the person's company domain."""
+    key = lead_key(request.get_json(silent=True) or {})
+    if key is None:
+        return jsonify({"error": "Lead not found: name and company are needed."}), 400
+    if not any(os.getenv(env) for env in linkedin.LOOKUP_KEYS):
+        return jsonify({"error": "Finding an email from LinkedIn needs a LeadOcean, Apollo or Prospeo key."}), 400
+    conn = db()
+    try:
+        lead = conn.execute("SELECT * FROM leads WHERE first_name=? AND last_name=? AND domain=?", key).fetchone()
+        if lead is None:
+            return jsonify({"error": "Lead not found."}), 404
+        li = conn.execute("SELECT handle FROM lead_channels WHERE channel='linkedin' AND first_name=? AND last_name=? AND domain=?",
+                          key).fetchone()
+        if li is None:
+            return jsonify({"error": "This lead has no LinkedIn profile saved."}), 400
+        person, status, source, logs = linkedin.find_by_linkedin(conn, profile_url("linkedin", li["handle"]))
+        if person is None:
+            conn.commit()
+            return jsonify({"email": None, "status": "not_found", "log": "\n".join(logs), "lead": dict(key=list(key))})
+        new_domain = clean_domain(person.get("domain") or "") or person["email"].split("@", 1)[1]
+        new_key = ((person.get("first_name") or key[0]).strip(), (person.get("last_name") or key[1]).strip(), new_domain)
+        rekey_lead(conn, key, new_key)
+        conn.execute("UPDATE leads SET email=?, status=?, source=? WHERE first_name=? AND last_name=? AND domain=?",
+                     (person["email"], status, source, *new_key))
+        conn.execute("INSERT OR REPLACE INTO lead_channels VALUES (?,?,?,?,?,?,?)",
+                     ("email", person["email"], *new_key, "", datetime.now().isoformat(timespec="seconds")))
+        conn.commit()
+        snap = lead_snapshot(conn, new_key)
+    finally:
+        conn.close()
+    if not _from_token():
+        push_lead_event("lead.updated", snap)
+    return jsonify({"email": person["email"], "status": status, "source": source, "log": "\n".join(logs),
+                    "first_name": new_key[0], "last_name": new_key[1], "domain": new_key[2]})
 
 
 @app.post("/api/reverify")
 def reverify_one():
-    body = request.get_json(silent=True) or {}
-    first = str(body.get("first_name", "")).strip()
-    last = str(body.get("last_name", "")).strip()
-    domain = clean_domain(body.get("domain", ""))
-    if not (first and last and domain):
-        return jsonify({"error": "Lead identify karne ke liye naam + domain chahiye."}), 400
+    key = lead_key(request.get_json(silent=True) or {})
+    if key is None:
+        return jsonify({"error": "Lead not found: name and company are needed."}), 400
+    first, last, domain = key
     if not os.getenv("REOON_API_KEY"):
-        return jsonify({"error": "Reoon key set nahi hai."}), 400
+        return jsonify({"error": "Add your Reoon key first (API keys page)."}), 400
     conn = db()
     try:
         email, status, source, log = reverify_row(
@@ -944,9 +1319,9 @@ def reverify_bulk():
     status = str(body.get("status", "risky")).strip()
     rows = [r for r in history_rows("", status) if r["email"]]
     if not rows:
-        return jsonify({"error": f"'{status}' status wale emails nahi mile."}), 400
+        return jsonify({"error": f"No leads with status '{status}' to re-check."}), 400
     if not os.getenv("REOON_API_KEY"):
-        return jsonify({"error": "Reoon key set nahi hai."}), 400
+        return jsonify({"error": "Add your Reoon key first (API keys page)."}), 400
     job_rows = [{"first_name": r["first_name"], "last_name": r["last_name"],
                  "domain": r["domain"], "email_in": r["email"]} for r in rows]
     job_id = jobs.create_job("reverify", job_rows, f"reverify-{status}")
@@ -958,7 +1333,7 @@ def reverify_bulk():
 @app.post("/api/push")
 def push_valid():
     if not os.getenv("WEBHOOK_URL", "").strip():
-        return jsonify({"error": "Pehle webhook URL set karo."}), 400
+        return jsonify({"error": "Set a webhook URL first (API keys page → Advanced)."}), 400
     rows = [r for r in history_rows("", "valid") if r["email"]]
     pushed = failed = 0
     for r in rows:
@@ -1000,11 +1375,11 @@ def create_schedule():
     name = str(body.get("name", "")).strip() or "schedule"
     csv_url = str(body.get("csv_url", "")).strip()
     if not csv_url.startswith(("http://", "https://")):
-        return jsonify({"error": "CSV URL http(s):// se shuru hona chahiye (Google Sheet publish-to-web CSV link bhi chalega)."}), 400
+        return jsonify({"error": "The CSV link must start with https:// (a Google Sheet published-to-web CSV link works)."}), 400
     try:
         interval = max(1.0, float(body.get("interval_hours", 24)))
     except (TypeError, ValueError):
-        return jsonify({"error": "interval_hours number hona chahiye."}), 400
+        return jsonify({"error": "Run every (hours) must be a number."}), 400
     sid = secrets.token_hex(6)
     conn = db()
     try:
@@ -1024,14 +1399,14 @@ def update_schedule(sid):
     try:
         s = conn.execute("SELECT * FROM schedules WHERE id=?", (sid,)).fetchone()
         if s is None:
-            return jsonify({"error": "Schedule nahi mila."}), 404
+            return jsonify({"error": "Schedule not found."}), 404
         enabled = 1 if body.get("enabled", s["enabled"]) else 0
         interval = s["interval_hours"]
         if "interval_hours" in body:
             try:
                 interval = max(1.0, float(body["interval_hours"]))
             except (TypeError, ValueError):
-                return jsonify({"error": "interval_hours number hona chahiye."}), 400
+                return jsonify({"error": "Run every (hours) must be a number."}), 400
         conn.execute("UPDATE schedules SET enabled=?, interval_hours=?, sheet_id=? WHERE id=?",
                      (enabled, interval, str(body.get("sheet_id", s["sheet_id"])).strip(), sid))
         conn.commit()
@@ -1088,13 +1463,13 @@ def quota():
 def leadocean_account():
     """LeadOcean ka asli plan/usage (free endpoint) — local counter se compare karo."""
     if not os.getenv("LEADOCEAN_API_KEY"):
-        return jsonify({"error": "LeadOcean key set nahi hai."}), 400
+        return jsonify({"error": "Add your LeadOcean key first."}), 400
     try:
         r = requests.get(lp.LEADOCEAN_BASE + "/v1/account",
                          headers={"x-api-key": os.environ["LEADOCEAN_API_KEY"]}, timeout=15)
         body = r.json()
     except (requests.RequestException, ValueError) as exc:
-        return jsonify({"error": f"LeadOcean tak nahi pahunch paaye: {exc}"}), 502
+        return jsonify({"error": f"Could not reach LeadOcean: {exc}"}), 502
     if not r.ok or body.get("success") is False:
         msg = (body.get("error") or {}).get("message") if isinstance(body.get("error"), dict) else body.get("error")
         return jsonify({"error": f"LeadOcean: HTTP {r.status_code} {msg or ''}".strip()}), 502
@@ -1107,7 +1482,7 @@ def leadocean_account():
 def notify_test():
     to = notify.recipients() or ([session["email"]] if session.get("email") else [])
     if not to:
-        return jsonify({"error": "Alert email (NOTIFY_EMAIL) set karo."}), 400
+        return jsonify({"error": "Set an alert email address first."}), 400
     ok, info = notify.send_email(to, "LeadFinder test alert",
                                  "Resend is connected. Alerts will arrive at this address.",
                                  notify._wrap("Test alert", ["Resend is connected.",
@@ -1130,7 +1505,11 @@ def stats():
             "ORDER BY substr(found_at,1,10) DESC LIMIT 270")]
     finally:
         conn.close()
-    return jsonify({"status_counts": status_counts, "pipeline_counts": pipeline_counts, "daily": daily})
+    temps = {"hot": 0, "warm": 0, "cold": 0}
+    for r in history_rows("", ""):
+        temps[r["temp"]] += 1
+    return jsonify({"status_counts": status_counts, "pipeline_counts": pipeline_counts,
+                    "temp_counts": temps, "daily": daily})
 
 
 @app.get("/api/sample.csv")

@@ -3,8 +3,9 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <script>try{var t=localStorage.getItem("lf_theme")||(matchMedia("(prefers-color-scheme: light)").matches?"light":"dark");document.documentElement.dataset.theme=t}catch(e){document.documentElement.dataset.theme="dark"}</script>
   <title>Login — LeadFinder</title>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700&display=swap"><link rel="stylesheet" href="style.css?v=2026.12.10-2">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700&display=swap"><link rel="stylesheet" href="style.css?v=2026.12.13-2">
   <style>
     [hidden]{display:none!important}
     .gbtn{display:flex;align-items:center;justify-content:center;gap:10px;height:40px;border-radius:var(--r);background:#fff;color:#1f1f1f;font-weight:600;text-decoration:none;border:1px solid #dadce0}
@@ -13,9 +14,9 @@
     .or{display:flex;align-items:center;gap:10px;color:var(--mu);font-size:12px}
     .or::before,.or::after{content:"";flex:1;height:1px;background:var(--bd)}
     .login-card form{display:flex;flex-direction:column;gap:10px}
-    .login-card input{height:36px}
+    .login-card input{height:44px}
     .code{letter-spacing:.4em;text-align:center;font-size:18px}
-    .lnk2{background:none;border:0;color:#aeb9ff;font-size:12px;cursor:pointer;padding:0;align-self:flex-start}
+    .lnk2{background:none;border:0;color:var(--pr);font-size:12px;cursor:pointer;padding:0;align-self:flex-start}
     .note2{font-size:12px;color:var(--mu);margin:0}
   </style>
 </head>

@@ -127,7 +127,7 @@ class ApiTest(BaseTest):
             r2 = self.client.post("/api/find", json={
                 "first_name": "Patrick", "last_name": "Collison", "domain": "stripe.com"})
             self.assertEqual(m.call_count, 1)  # cached, no second lookup
-            self.assertIn("Pehle se", r2.json["log"])
+            self.assertIn("Already found", r2.json["log"])
         hist = self.client.get("/api/history").json
         self.assertEqual(len(hist), 1)
         self.assertEqual(hist[0]["email"], "p@stripe.com")
@@ -262,7 +262,7 @@ class JobsTest(BaseTest):
         r = self.upload(b"first_name,last_name,domain\nA,B,x.com\n")
         job = wait_job(self.client, r.json["job_id"])
         self.assertEqual(job["status"], "paused")
-        self.assertIn("credits khatam", job["error"])
+        self.assertIn("credits are used up", job["error"])
         self.assertEqual(job["rows"][0]["state"], "pending")  # kuch kharch nahi hua
         os.environ["HUNTER_LIMIT"] = "5"
         with mock.patch.object(lp, "find_email", return_value=("a@x.com", "valid", "hunter")):
@@ -734,7 +734,8 @@ class InboundLeadTest(BaseTest):
         r = self.client.post("/api/leads/inbound", headers=h, json={"phone": "+91 98765-43210", "name": "Ravi"})
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.json["lead"]["status"], "phone")
-        self.assertEqual(r.json["lead"]["domain"], "phone")
+        # keyed by the number, so two people called Ravi never collide
+        self.assertEqual(r.json["lead"]["domain"], "phone:919876543210")
 
     def test_keeps_later_pipeline_stage(self):
         h = self._token()
@@ -743,6 +744,191 @@ class InboundLeadTest(BaseTest):
                                                              "domain": "acme.io", "pipeline": "replied"})
         r = self.client.post("/api/leads/inbound", headers=h, json={"email": "a@acme.io", "name": "Ann Lee"})
         self.assertEqual(r.json["lead"]["pipeline"], "replied")
+
+
+class LeadToolsTest(BaseTest):
+    """Delete, score and the live lookup used while typing."""
+
+    def _add(self, first, last, domain, email, status="valid"):
+        conn = webapp.db()
+        conn.execute("INSERT INTO leads VALUES (?,?,?,?,?,?,?)",
+                     (first, last, domain, email, status, "leadocean", "2026-12-01T10:00:00"))
+        conn.commit()
+        conn.close()
+
+    def test_delete_removes_lead_and_meta(self):
+        self._add("Ann", "Lee", "acme.io", "ann@acme.io")
+        self._add("Bob", "Ray", "acme.io", "bob@acme.io")
+        self.client.post("/api/leads/meta", json={"first_name": "Ann", "last_name": "Lee",
+                                                  "domain": "acme.io", "notes": "call back"})
+        r = self.client.post("/api/leads/delete", json={"leads": [
+            {"first_name": "Ann", "last_name": "Lee", "domain": "acme.io"}]})
+        self.assertEqual(r.json["deleted"], 1)
+        rows = self.client.get("/api/history").json
+        self.assertEqual([x["first_name"] for x in rows], ["Bob"])
+        conn = webapp.db()
+        self.assertIsNone(conn.execute("SELECT * FROM lead_meta WHERE first_name='Ann'").fetchone())
+        conn.close()
+        self.assertEqual(self.client.post("/api/leads/delete", json={"leads": []}).status_code, 400)
+
+    def test_delete_accepts_beacon_text_body(self):
+        self._add("Ann", "", "acme.io", "ann@acme.io")
+        body = json.dumps({"leads": [{"first_name": "Ann", "last_name": "", "domain": "acme.io"}]})
+        r = self.client.post("/api/leads/delete", data=body, content_type="text/plain")
+        self.assertEqual(r.json["deleted"], 1)
+
+    def test_auto_score_and_manual_override(self):
+        self._add("Ann", "Lee", "acme.io", "ann@acme.io", "valid")
+        row = self.client.get("/api/history").json[0]
+        self.assertEqual((row["score"], row["temp"], row["score_auto"]), (40, "warm", True))
+        r = self.client.post("/api/leads/meta", json={"first_name": "Ann", "last_name": "Lee",
+                                                      "domain": "acme.io", "pipeline": "interested"})
+        self.assertEqual((r.json["lead"]["score"], r.json["lead"]["temp"]), (75, "hot"))
+        r = self.client.post("/api/leads/meta", json={"first_name": "Ann", "last_name": "Lee",
+                                                      "domain": "acme.io", "score": "cold"})
+        self.assertEqual((r.json["lead"]["score"], r.json["lead"]["score_auto"]), (20, False))
+        # stage stays when only the score changes
+        self.assertEqual(r.json["lead"]["pipeline"], "interested")
+        self.assertEqual(len(self.client.get("/api/history?temp=cold").json), 1)
+        self.assertEqual(len(self.client.get("/api/history?temp=hot").json), 0)
+        r = self.client.post("/api/leads/meta", json={"first_name": "Ann", "last_name": "Lee",
+                                                      "domain": "acme.io", "score": "auto"})
+        self.assertEqual(r.json["lead"]["score"], 75)
+        self.assertEqual(self.client.get("/api/stats").json["temp_counts"]["hot"], 1)
+
+    def test_meta_partial_update_keeps_notes(self):
+        self._add("Ann", "Lee", "acme.io", "ann@acme.io")
+        key = {"first_name": "Ann", "last_name": "Lee", "domain": "acme.io"}
+        self.client.post("/api/leads/meta", json={**key, "notes": "met at expo", "tags": "vip, expo"})
+        self.client.post("/api/leads/meta", json={**key, "pipeline": "contacted"})
+        row = self.client.get("/api/history").json[0]
+        self.assertEqual((row["notes"], row["tags"], row["pipeline"]), ("met at expo", "vip,expo", "contacted"))
+
+    def test_lookup_finds_saved_lead(self):
+        self._add("Ann", "Lee", "acme.io", "ann@acme.io")
+        r = self.client.get("/api/leads/lookup?first=ann&last=LEE&domain=https://www.acme.io/")
+        self.assertTrue(r.json["found"])
+        self.assertEqual(r.json["lead"]["email"], "ann@acme.io")
+        self.assertFalse(self.client.get("/api/leads/lookup?first=x&last=y&domain=acme.io").json["found"])
+        self.assertFalse(self.client.get("/api/leads/lookup?first=ann&last=lee&domain=acme").json["found"])
+
+    def test_inbound_score_is_stored(self):
+        with mock.patch.object(lp, "verify", return_value="valid"):
+            self.client.post("/api/leads/inbound", json={"email": "p@glow.in", "name": "Priya S", "score": 30})
+        row = self.client.get("/api/history").json[0]
+        self.assertEqual((row["score"], row["score_auto"]), (30, False))
+
+    def test_find_uses_saved_lead_whatever_the_case(self):
+        self._add("Ann", "Lee", "acme.io", "ann@acme.io")
+        os.environ["LEADOCEAN_API_KEY"] = "fake"
+        r = self.client.post("/api/find", json={"first_name": "ann", "last_name": "LEE", "domain": "acme.io"})
+        self.assertIn("Already found", r.json["log"])
+        self.assertEqual((r.json["first_name"], r.json["email"]), ("Ann", "ann@acme.io"))
+
+    def test_history_limit_and_full_name_search(self):
+        self._add("Ann", "Lee", "acme.io", "ann@acme.io")
+        self._add("Bob", "Ray", "acme.io", "bob@acme.io")
+        self.assertEqual(len(self.client.get("/api/history?limit=1").json), 1)
+        self.assertEqual(len(self.client.get("/api/history?q=ann%20lee").json), 1)
+
+
+class ChannelLeadTest(BaseTest):
+    """Leads from the Instagram / WhatsApp app and saved LinkedIn profiles."""
+
+    def test_instagram_dm_then_email_joins_same_lead(self):
+        r = self.client.post("/api/leads/inbound", json={
+            "channel": "instagram", "instagram": "@Priya.Glow", "instagram_id": "1789", "name": "Priya",
+            "text": "hi, price?", "stage": "new"})
+        lead = r.json["lead"]
+        self.assertEqual((lead["domain"], lead["status"], lead["pipeline"]), ("instagram:priya.glow", "social", ""))
+        self.assertIn("instagram", lead["tags"])
+        # a second Priya on Instagram is a different lead
+        r2 = self.client.post("/api/leads/inbound", json={"channel": "instagram", "instagram": "priya_2", "name": "Priya"})
+        self.assertTrue(r2.json["created"])
+        # the first Priya later types her email in a DM (only the id is known this time)
+        r3 = self.client.post("/api/leads/inbound", json={
+            "channel": "instagram", "instagram_id": "1789", "text": "my mail is Priya@SalonGlow.in", "stage": "interested"})
+        self.assertFalse(r3.json["created"])
+        self.assertEqual((r3.json["lead"]["email"], r3.json["lead"]["status"], r3.json["lead"]["pipeline"]),
+                         ("priya@salonglow.in", "risky", "interested"))
+        rows = self.client.get("/api/history").json
+        self.assertEqual(len(rows), 2)
+        mine = [x for x in rows if x["domain"] == "instagram:priya.glow"][0]
+        self.assertEqual(mine["channels"][0]["url"], "https://www.instagram.com/priya.glow/")
+        self.assertIn("message: my mail is", mine["notes"].splitlines()[0])
+        # a "new" stage never moves a lead backwards
+        r4 = self.client.post("/api/leads/inbound", json={"channel": "instagram", "instagram": "priya.glow", "stage": "new"})
+        self.assertEqual(r4.json["lead"]["pipeline"], "interested")
+
+    def test_whatsapp_lead(self):
+        r = self.client.post("/api/leads/inbound", json={"channel": "whatsapp", "whatsapp": "919876543210", "name": "Ravi Kumar"})
+        lead = r.json["lead"]
+        self.assertEqual((lead["first_name"], lead["domain"], lead["status"]), ("Ravi", "whatsapp:919876543210", "phone"))
+        self.assertEqual(lead["channels"][0]["url"], "https://wa.me/919876543210")
+        self.assertEqual(len(self.client.get("/api/history?channel=whatsapp").json), 1)
+        self.assertEqual(len(self.client.get("/api/history?channel=instagram").json), 0)
+        self.assertEqual(self.client.post("/api/leads/inbound", json={"channel": "whatsapp", "whatsapp": "12"}).status_code, 400)
+
+    def test_linkedin_save_then_find_email(self):
+        r = self.client.post("/api/leads/inbound", json={
+            "channel": "linkedin", "linkedin_url": "https://www.linkedin.com/in/Ann-Lee-123/?trk=x", "name": "Ann Lee",
+            "headline": "Founder at Acme", "stage": "new"})
+        lead = r.json["lead"]
+        self.assertEqual(lead["domain"], "linkedin:in/ann-lee-123")
+        self.client.post("/api/leads/meta", json={**{k: lead[k] for k in ("first_name", "last_name", "domain")}, "notes": "met at expo"})
+        os.environ["LEADOCEAN_API_KEY"] = "fake"
+        person = {"email": "ann@acme.io", "first_name": "Ann", "last_name": "Lee", "domain": "acme.io"}
+        with mock.patch.object(linkedin, "find_by_linkedin", return_value=(person, "valid", "leadocean", ["  - ok"])) as f:
+            r = self.client.post("/api/leads/find-email", json={k: lead[k] for k in ("first_name", "last_name", "domain")})
+        self.assertEqual(f.call_args.args[1], "https://www.linkedin.com/in/ann-lee-123/")
+        self.assertEqual((r.json["email"], r.json["domain"]), ("ann@acme.io", "acme.io"))
+        rows = self.client.get("/api/history").json
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["email"], rows[0]["status"], rows[0]["notes"]), ("ann@acme.io", "valid", "met at expo"))
+        self.assertEqual(rows[0]["channels"][0]["channel"], "linkedin")
+        # saving the same profile again finds the moved lead
+        r = self.client.post("/api/leads/inbound", json={"channel": "linkedin", "linkedin_url": "linkedin.com/in/ann-lee-123"})
+        self.assertFalse(r.json["created"])
+        self.assertEqual(r.json["lead"]["domain"], "acme.io")
+
+    def test_delete_forgets_handles(self):
+        r = self.client.post("/api/leads/inbound", json={"channel": "instagram", "instagram": "ravi"})
+        lead = r.json["lead"]
+        self.client.post("/api/leads/delete", json={"leads": [lead]})
+        r = self.client.post("/api/leads/inbound", json={"channel": "instagram", "instagram": "ravi"})
+        self.assertTrue(r.json["created"])
+
+
+class LeadRouterTest(BaseTest):
+    """The n8n Lead Router: hot flag, stable lead id, and events for leads saved in this app."""
+
+    def tearDown(self):
+        os.environ.pop("LEADS_HOOK_URL", None)
+
+    def test_became_hot_only_once(self):
+        r = self.client.post("/api/leads/inbound", json={"channel": "whatsapp", "whatsapp": "919812345678", "name": "Ravi K", "stage": "new"})
+        self.assertEqual((r.json["lead"]["temp"], r.json["became_hot"]), ("warm", False))
+        self.assertEqual(r.json["lead"]["lead_id"], "whatsapp:919812345678")
+        r = self.client.post("/api/leads/inbound", json={"channel": "whatsapp", "whatsapp": "919812345678", "stage": "interested"})
+        self.assertEqual((r.json["lead"]["temp"], r.json["became_hot"]), ("hot", True))
+        r = self.client.post("/api/leads/inbound", json={"channel": "whatsapp", "whatsapp": "919812345678", "text": "hi again"})
+        self.assertFalse(r.json["became_hot"])
+
+    def test_linkedin_save_in_app_tells_the_router_but_token_calls_do_not(self):
+        r = self.client.post("/api/settings", json={"leads_hook_url": "ftp://x"})
+        self.assertIn(r.status_code, (400, 401))
+        os.environ["LEADS_HOOK_URL"] = "https://n8n.example.com/webhook/lead-router-abc"
+        with mock.patch.object(webapp.requests, "post") as post:
+            self.client.post("/api/leads/inbound", json={"channel": "linkedin", "linkedin_url": "https://linkedin.com/in/ann-lee", "name": "Ann Lee", "stage": "new"})
+            time.sleep(0.2)
+            self.assertEqual(post.call_count, 1)
+            body = post.call_args.kwargs["json"]
+            self.assertEqual((body["event"], body["lead"]["lead_id"], body["lead"]["first_name"]), ("lead.inbound", "linkedin:in/ann-lee", "Ann"))
+            post.reset_mock()
+            self.client.post("/api/leads/inbound", headers={"Authorization": "Bearer lf_x"},
+                             json={"channel": "instagram", "instagram": "z.z"})
+            time.sleep(0.2)
+            self.assertEqual(post.call_count, 0)
 
 
 if __name__ == "__main__":

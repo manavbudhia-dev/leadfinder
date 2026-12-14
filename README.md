@@ -61,3 +61,19 @@ API keys, limits, order and Resend settings can also be set in the UI (stored en
 ```
 
 Email or phone is required. The email is checked with Reoon when a key is set (otherwise saved as *risky*); no LeadOcean/Apollo credits are spent. The lead gets pipeline **interested**, tags `inbound,<source>`, and a dated line in its notes; a later call for the same person adds a new line and keeps a `replied`/`closed` stage. A first-time lead sends the **New inbound lead** email alert (Settings → Alerts).
+
+## Leads: delete, score, live lookup
+
+- `POST /api/leads/delete` with `{"leads": [{"first_name", "last_name", "domain"}]}` deletes leads and their stage/tags/notes. The UI waits 5 seconds (Undo) before sending it.
+- Every lead has a **score** (0-100) shown as Hot (70+), Warm (40+) or Cold. It is worked out from the email status, the stage and the inbound tag, unless you set Hot/Warm/Cold yourself or the website chat sends a `score`. `POST /api/leads/meta` takes `score` (`hot`, `warm`, `cold`, `auto` or a number) and changes only the fields you send. `/api/history` accepts `temp=hot|warm|cold` and `limit`.
+- `GET /api/leads/lookup?first=&last=&domain=` says whether a person is already saved; the Find page calls it while you type so you don't spend credits twice.
+
+## Leads from Instagram, WhatsApp and LinkedIn
+
+- **Autopilot (Instagram DMs, comments, WhatsApp):** Automation → *Get leads from your other apps* → **Create Autopilot key**. Paste the key and this app's address into Autopilot's home page → *Send leads to LeadFinder*. Autopilot then posts each new person to `/api/leads/inbound` with `channel` = `instagram` or `whatsapp`, their handle or number, and the message. A person is recognised again by any handle, number or email, so an email they type later joins the same lead.
+- **LinkedIn:** drag the **Save to LeadFinder** button (Automation page) to your bookmarks bar. On a LinkedIn profile, click it: a LeadFinder tab opens to save the person for free, or save and find their email (one credit, `POST /api/leads/find-email`).
+- Extra fields on `/api/leads/inbound`: `channel`, `instagram`, `instagram_id`, `whatsapp`, `linkedin_url`, `headline`, `text`, `stage` (`new` keeps a lead out of *Interested*; a stage never moves backwards). `/api/history` takes `channel=instagram|whatsapp|linkedin|website|finder` and each row lists its `channels` with profile links.
+
+### Through n8n (Lead Router)
+
+Autopilot's home page can build an n8n **Lead Router** in one click (see the insta repo, `n8n/lead-router.json`). It then sends Instagram and WhatsApp events to n8n instead of here; n8n saves each person here, adds a row to the *All Leads* Google Sheet tab and sends a Telegram alert when the inbound answer has `became_hot: true`. Autopilot also sets `leads_hook_url` here, so leads saved in this app (LinkedIn bookmark, `lead.inbound`; email found, `lead.updated`) reach the same router. Calls made with an API token never trigger it, so there are no loops. Inbound answers now include `lead.score`, `lead.temp`, `lead.lead_id` (stable across a LinkedIn lead moving to its company domain), `became_hot` and `app_url`.

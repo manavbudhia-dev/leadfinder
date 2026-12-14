@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#0b0d17">
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap">
-<link rel="stylesheet" href="style.css?v=2026.12.13-2"></head>
+<link rel="stylesheet" href="style.css?v=2026.12.14-1"></head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
 <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
@@ -126,7 +126,7 @@
      <button type="button" class="chip" data-f="temp:cold">Cold</button>
     </div>
     <label class="sel"><select id="leads-channel" aria-label="Source"><option value="">All sources</option><option value="instagram">Instagram</option><option value="whatsapp">WhatsApp</option><option value="linkedin">LinkedIn</option><option value="website">Website chat</option><option value="finder">Email finder</option></select><svg class="i" viewBox="0 0 24 24"><use href="#i-down"/></svg></label>
-    <label class="sel"><select id="leads-stage" aria-label="Stage"><option value="">Any stage</option><option value="none">New</option><option value="contacted">Contacted</option><option value="interested">Interested</option><option value="replied">Replied</option><option value="closed">Closed</option></select><svg class="i" viewBox="0 0 24 24"><use href="#i-down"/></svg></label>
+    <label class="sel"><select id="leads-stage" aria-label="Stage"><option value="">Any stage</option><option value="none">New</option><option value="interested">Interested</option><option value="contacted">Contacted</option><option value="replied">Replied</option><option value="closed">Closed</option></select><svg class="i" viewBox="0 0 24 24"><use href="#i-down"/></svg></label>
    </div>
    <div class="card flush">
     <div class="lh" id="leads-head"><label class="ck"><input type="checkbox" id="leads-all" aria-label="Select all"><i></i></label><span>Lead</span><span>Email</span><span>Status</span><span>Score</span><span>Stage</span><span></span></div>
@@ -268,7 +268,7 @@
 <!-- bulk bar -->
 <div class="bulkbar" id="bulkbar" aria-hidden="true">
  <b id="bulk-n">0 selected</b>
- <label class="sel sm"><select id="bulk-stage" aria-label="Set stage"><option value="">Set stage…</option><option value="__new">New</option><option value="contacted">Contacted</option><option value="interested">Interested</option><option value="replied">Replied</option><option value="closed">Closed</option></select><svg class="i" viewBox="0 0 24 24"><use href="#i-down"/></svg></label>
+ <label class="sel sm"><select id="bulk-stage" aria-label="Set stage"><option value="">Set stage…</option><option value="__new">New</option><option value="interested">Interested</option><option value="contacted">Contacted</option><option value="replied">Replied</option><option value="closed">Closed</option></select><svg class="i" viewBox="0 0 24 24"><use href="#i-down"/></svg></label>
  <label class="sel sm"><select id="bulk-score" aria-label="Mark as"><option value="">Mark as…</option><option value="hot">Hot</option><option value="warm">Warm</option><option value="cold">Cold</option><option value="auto">Auto score</option></select><svg class="i" viewBox="0 0 24 24"><use href="#i-down"/></svg></label>
  <button type="button" class="btn sm" data-bulk="export"><svg class="i" viewBox="0 0 24 24"><use href="#i-dl"/></svg>Export</button>
  <button type="button" class="btn sm danger" data-bulk="delete"><svg class="i" viewBox="0 0 24 24"><use href="#i-trash"/></svg>Delete</button>
@@ -283,7 +283,7 @@
   <div class="dem" id="dr-email"></div>
   <div class="reach" id="dr-reach"></div>
   <div class="dsec"><small>How hot is this lead?</small><div class="seg four" id="dr-score"><span class="seg-k" aria-hidden="true"></span><button type="button" data-s="hot">Hot</button><button type="button" data-s="warm">Warm</button><button type="button" data-s="cold">Cold</button><button type="button" data-s="auto">Auto</button></div><p class="hint" id="dr-score-h"></p></div>
-  <div class="dsec"><small>Stage</small><div class="stages" id="dr-stage"><button type="button" data-v="">New</button><button type="button" data-v="contacted">Contacted</button><button type="button" data-v="interested">Interested</button><button type="button" data-v="replied">Replied</button><button type="button" data-v="closed">Closed</button></div></div>
+  <div class="dsec"><small>Stage</small><div class="stages" id="dr-stage"><button type="button" data-v="">New</button><button type="button" data-v="interested">Interested</button><button type="button" data-v="contacted">Contacted</button><button type="button" data-v="replied">Replied</button><button type="button" data-v="closed">Closed</button></div></div>
   <label class="fld"><span>Tags <em>comma separated</em></span><input id="dr-tags" placeholder="vip, expo"></label>
   <label class="fld"><span>Notes <em class="saved" id="dr-saved">Saved</em></span><textarea id="dr-notes" rows="5" placeholder="Anything to remember about this lead"></textarea></label>
   <dl class="facts" id="dr-facts"></dl>
@@ -294,5 +294,5 @@
 <!-- confirm dialog -->
 <div class="modal" id="confirm" hidden role="alertdialog" aria-modal="true" aria-labelledby="cf-t"><div class="mbox"><b id="cf-t"></b><p id="cf-p"></p><div class="row gap end"><button type="button" class="btn" id="cf-no">Cancel</button><button type="button" class="btn danger" id="cf-yes">Delete</button></div></div></div>
 <div id="toasts" role="status" aria-live="polite"></div>
-<script src="app.js?v=2026.12.13-2"></script>
+<script src="app.js?v=2026.12.14-1"></script>
 </body></html>

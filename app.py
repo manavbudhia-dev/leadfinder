@@ -118,9 +118,11 @@ TEMP_SCORE = {"hot": 85, "warm": 55, "cold": 20}
 def auto_score(row):
     if row.get("pipeline") == "closed":
         return 100
-    pts = STATUS_POINTS.get(row.get("status"), 0) + STAGE_POINTS.get(row.get("pipeline"), 0)
-    if "inbound" in [t.strip() for t in (row.get("tags") or "").split(",")]:
-        pts += 15
+    inbound = "inbound" in [t.strip() for t in (row.get("tags") or "").split(",")]
+    stage = row.get("pipeline")
+    # An inbound lead was already interested before you emailed it, so "contacted" must not lower its score.
+    stage_pts = STAGE_POINTS["interested"] if stage == "contacted" and inbound else STAGE_POINTS.get(stage, 0)
+    pts = STATUS_POINTS.get(row.get("status"), 0) + stage_pts + (15 if inbound else 0)
     return min(100, pts)
 
 
@@ -997,7 +999,13 @@ def lookup_lead():
 INBOUND_EMAIL_RE = re.compile(r"^[\w.+'-]+@[\w-]+(\.[\w-]+)+$")
 EMAIL_IN_TEXT_RE = re.compile(r"[\w.+'-]+@[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}", re.I)
 CHANNELS = ("instagram", "whatsapp", "linkedin", "website")
-STAGE_ORDER = ["", "contacted", "interested", "replied", "closed"]
+# New -> Interested (they showed interest) -> Contacted (you emailed) -> Replied -> Closed
+STAGE_ORDER = ["", "interested", "contacted", "replied", "closed"]
+EMAIL_ANY_RE = re.compile(r"[\w.+'-]+@[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}", re.I)
+
+
+def later_stage(a, b):
+    return max(a or "", b or "", key=lambda s: STAGE_ORDER.index(s) if s in STAGE_ORDER else 0)
 CHANNELS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS lead_channels (
     channel TEXT, handle TEXT, first_name TEXT, last_name TEXT, domain TEXT,
@@ -1080,7 +1088,7 @@ def rekey_lead(conn, old, new):
         if m_new:
             tags = list(dict.fromkeys(t for t in f"{m_new['tags']},{m_old['tags']}".split(",") if t.strip()))
             notes = "\n".join(x for x in (m_new["notes"], m_old["notes"]) if x)[:5000]
-            stage = max(m_new["pipeline"] or "", m_old["pipeline"] or "", key=lambda s: STAGE_ORDER.index(s) if s in STAGE_ORDER else 0)
+            stage = later_stage(m_new["pipeline"], m_old["pipeline"])
             score = m_new["score"] if m_new["score"] is not None else m_old["score"]
             save_meta(conn, new, stage, ",".join(tags), notes, score)
             conn.execute("DELETE FROM lead_meta WHERE first_name=? AND last_name=? AND domain=?", old)
@@ -1233,7 +1241,7 @@ def inbound_lead():
         old_notes = (meta["notes"] if meta else "") or ""
         notes = (" | ".join(line) + ("\n" + old_notes if old_notes else ""))[:5000]
         old_stage = (meta["pipeline"] if meta else "") or ""
-        pipeline = max(old_stage, stage_in, key=lambda s: STAGE_ORDER.index(s) if s in STAGE_ORDER else 0)
+        pipeline = later_stage(old_stage, stage_in)
         old_score = meta["score"] if meta else None
         save_meta(conn, key, pipeline, ",".join(tags), notes, score if "score" in body else old_score)
         conn.commit()
@@ -1255,6 +1263,46 @@ def inbound_lead():
                      if c not in ("email", "phone") and not h.startswith("id:")],
         "score": snap["score"], "temp": snap["temp"], "lead_id": snap["lead_id"]},
         "became_hot": became_hot, "app_url": request.host_url.rstrip("/")})
+
+
+@app.post("/api/leads/contacted")
+def mark_contacted():
+    """An email went out to these addresses (sent from Zealmail, through the n8n Lead Router).
+    Body: {"to": "a@x.com, \"Ravi\" <r@y.in>"} or {"emails": [...]}, optional "subject", "message_id".
+    Every saved lead with one of these emails moves to Contacted (never backwards: Replied / Closed stay)
+    and gets a note. Addresses that are not leads are ignored. Answers with the updated leads."""
+    body = request.get_json(silent=True) or {}
+    raw = body.get("emails") if isinstance(body.get("emails"), list) else [body.get("to") or ""]
+    emails = list(dict.fromkeys(m.group(0).lower() for item in raw[:50] for m in EMAIL_ANY_RE.finditer(str(item))))
+    if not emails:
+        return jsonify({"error": "No email address given."}), 400
+    subject = _clip(body.get("subject"), 200)
+    line = f"[{datetime.now():%Y-%m-%d %H:%M}] emailed" + (f": {subject}" if subject else "")
+    leads = []
+    conn = db()
+    try:
+        keys = []
+        for em in emails:
+            keys += [tuple(r) for r in conn.execute(
+                "SELECT first_name, last_name, domain FROM leads WHERE lower(email)=?", (em,))]
+            keys += [(r["first_name"], r["last_name"], r["domain"]) for r in conn.execute(
+                "SELECT first_name, last_name, domain FROM lead_channels WHERE channel='email' AND handle=?", (em,))]
+        for key in dict.fromkeys(keys):
+            if not conn.execute("SELECT 1 FROM leads WHERE first_name=? AND last_name=? AND domain=?", key).fetchone():
+                continue
+            m = conn.execute("SELECT * FROM lead_meta WHERE first_name=? AND last_name=? AND domain=?", key).fetchone()
+            notes = (line + ("\n" + m["notes"] if m and m["notes"] else ""))[:5000]
+            tags = [t for t in ((m["tags"] if m else "") or "").split(",") if t]
+            if "emailed" not in tags:
+                tags.append("emailed")
+            save_meta(conn, key, later_stage(m["pipeline"] if m else "", "contacted"), ",".join(tags), notes,
+                      m["score"] if m else None)
+            leads.append(key)
+        conn.commit()
+        snaps = [lead_snapshot(conn, k) for k in leads]
+    finally:
+        conn.close()
+    return jsonify({"ok": True, "matched": len(snaps), "leads": snaps, "app_url": request.host_url.rstrip("/")})
 
 
 @app.post("/api/leads/find-email")

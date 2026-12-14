@@ -931,5 +931,41 @@ class LeadRouterTest(BaseTest):
             self.assertEqual(post.call_count, 0)
 
 
+class ContactedTest(BaseTest):
+    """Zealmail sent an email -> the lead moves to Contacted (New -> Interested -> Contacted -> Replied -> Closed)."""
+
+    def test_chatbot_lead_becomes_contacted_and_keeps_score(self):
+        with mock.patch.object(lp, "verify", return_value="valid"):
+            r = self.client.post("/api/leads/inbound", json={"email": "Priya@SalonGlow.in", "name": "Priya S"})
+        self.assertEqual((r.json["lead"]["pipeline"], r.json["lead"]["score"]), ("interested", 90))
+        r = self.client.post("/api/leads/contacted", json={"to": '"Priya S" <priya@salonglow.in>, boss@other.com', "subject": "Your quote"})
+        self.assertEqual(r.json["matched"], 1)
+        lead = r.json["leads"][0]
+        self.assertEqual((lead["pipeline"], lead["score"], lead["temp"]), ("contacted", 90, "hot"))
+        self.assertIn("emailed: Your quote", lead["notes"].splitlines()[0])
+        self.assertIn("emailed", lead["tags"])
+        # a later chat message ("interested") does not move it back
+        with mock.patch.object(lp, "verify", return_value="valid"):
+            r = self.client.post("/api/leads/inbound", json={"email": "priya@salonglow.in"})
+        self.assertEqual(r.json["lead"]["pipeline"], "contacted")
+
+    def test_replied_stays_and_unknown_is_ignored(self):
+        conn = webapp.db()
+        conn.execute("INSERT INTO leads VALUES ('Ann','Lee','acme.io','ann@acme.io','valid','leadocean','2026-12-01')")
+        conn.commit(); conn.close()
+        self.client.post("/api/leads/meta", json={"first_name": "Ann", "last_name": "Lee", "domain": "acme.io", "pipeline": "replied"})
+        r = self.client.post("/api/leads/contacted", json={"emails": ["ann@acme.io"]})
+        self.assertEqual(r.json["leads"][0]["pipeline"], "replied")
+        self.assertEqual(self.client.post("/api/leads/contacted", json={"to": "x@nowhere.io"}).json["matched"], 0)
+        self.assertEqual(self.client.post("/api/leads/contacted", json={"to": "no email"}).status_code, 400)
+
+    def test_outbound_contacted_is_not_hot(self):
+        conn = webapp.db()
+        conn.execute("INSERT INTO leads VALUES ('Bob','Ray','acme.io','bob@acme.io','valid','leadocean','2026-12-01')")
+        conn.commit(); conn.close()
+        lead = self.client.post("/api/leads/contacted", json={"to": "bob@acme.io"}).json["leads"][0]
+        self.assertEqual((lead["score"], lead["temp"]), (50, "warm"))
+
+
 if __name__ == "__main__":
     unittest.main()

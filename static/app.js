@@ -18,7 +18,7 @@ const KEY_ENVS = ["LEADOCEAN_API_KEY", "REOON_API_KEY", "HUNTER_API_KEY", "PROSP
 const PNAME = { leadocean: "LeadOcean", apollo: "Apollo", prospeo: "Prospeo", hunter: "Hunter", pattern: "Pattern guess", cache: "Saved", instagram: "Instagram", whatsapp: "WhatsApp", linkedin: "LinkedIn", "website-chat": "Website chat" };
 const pname = (p) => PNAME[p] || cap(p || "");
 const STATUS = { valid: "Verified", risky: "Unsure", not_found: "Not found", invalid: "Invalid", phone: "Phone only", social: "No email yet" };
-const STAGE = { "": "New", contacted: "Contacted", interested: "Interested", replied: "Replied", closed: "Closed" };
+const STAGE = { "": "New", interested: "Interested", contacted: "Contacted", replied: "Replied", closed: "Closed" };
 const TEMP = { hot: "Hot", warm: "Warm", cold: "Cold" };
 const AV = ["#7c6cf5", "#ec4899", "#3b82f6", "#16a34a", "#f59e0b", "#06b6d4", "#a855f7", "#ef4444"];
 const avColor = (s) => AV[[...String(s)].reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 7) % AV.length];
@@ -945,7 +945,7 @@ function drawDaily(stats) {
 function drawFunnel(stats) {
   const sc = stats.status_counts || {}, pc = stats.pipeline_counts || {};
   const total = Object.values(sc).reduce((a, b) => a + b, 0);
-  const steps = [["All leads", total], ["Verified", sc.valid || 0], ["Contacted", ["contacted", "interested", "replied", "closed"].reduce((a, k) => a + (pc[k] || 0), 0)], ["Interested", ["interested", "replied", "closed"].reduce((a, k) => a + (pc[k] || 0), 0)], ["Replied", (pc.replied || 0) + (pc.closed || 0)], ["Closed", pc.closed || 0]];
+  const steps = [["All leads", total], ["Verified", sc.valid || 0], ["Interested", ["interested", "contacted", "replied", "closed"].reduce((a, k) => a + (pc[k] || 0), 0)], ["Contacted", ["contacted", "replied", "closed"].reduce((a, k) => a + (pc[k] || 0), 0)], ["Replied", (pc.replied || 0) + (pc.closed || 0)], ["Closed", pc.closed || 0]];
   $("funnel").innerHTML = steps.map(([t, n]) => `<div class="fr"><span>${t}</span><i class="bar"><i style="width:0" data-w="${total ? Math.max(n ? 2 : 0, (n / total) * 100) : 0}"></i></i><b>${n.toLocaleString()}</b></div>`).join("");
   requestAnimationFrame(() => requestAnimationFrame(() => $$("#funnel [data-w]").forEach((e) => { e.style.width = e.dataset.w + "%"; })));
 }

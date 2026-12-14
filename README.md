@@ -77,3 +77,7 @@ Email or phone is required. The email is checked with Reoon when a key is set (o
 ### Through n8n (Lead Router)
 
 Autopilot's home page can build an n8n **Lead Router** in one click (see the insta repo, `n8n/lead-router.json`). It then sends Instagram and WhatsApp events to n8n instead of here; n8n saves each person here, adds a row to the *All Leads* Google Sheet tab and sends a Telegram alert when the inbound answer has `became_hot: true`. Autopilot also sets `leads_hook_url` here, so leads saved in this app (LinkedIn bookmark, `lead.inbound`; email found, `lead.updated`) reach the same router. Calls made with an API token never trigger it, so there are no loops. Inbound answers now include `lead.score`, `lead.temp`, `lead.lead_id` (stable across a LinkedIn lead moving to its company domain), `became_hot` and `app_url`.
+
+### Contacted when an email goes out (Zealmail)
+
+Stages run **New → Interested → Contacted → Replied → Closed**. `POST /api/leads/contacted` with `{"to": "…"}` (or `{"emails": [...]}`, optional `subject`) moves every saved lead with one of those emails to *Contacted* (never backwards), tags it `emailed` and adds a note. The n8n Lead Router calls it for Zealmail's `message.outbound` webhook. An inbound lead keeps its score when it moves from Interested to Contacted.

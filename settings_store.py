@@ -11,7 +11,8 @@ from cryptography.fernet import Fernet, InvalidToken
 
 import lead_pipeline as lp
 
-SETTING_KEYS = ["LEADOCEAN_API_KEY", "REOON_API_KEY", "HUNTER_API_KEY", "PROSPEO_API_KEY", "APOLLO_API_KEY"]
+SETTING_KEYS = ["LEADOCEAN_API_KEY", "REOON_API_KEY", "HUNTER_API_KEY", "PROSPEO_API_KEY", "APOLLO_API_KEY",
+                "GOOGLE_PLACES_API_KEY"]
 LIMIT_KEYS = [f"{name.upper()}_LIMIT" for name, _, _, _ in lp.PROVIDERS]
 SENSITIVE = set(SETTING_KEYS) | {"WEBHOOK_URL", "LEADS_HOOK_URL", "OUTREACH_API_KEY", "RESEND_API_KEY"}
 ENC_PREFIX = "enc:"

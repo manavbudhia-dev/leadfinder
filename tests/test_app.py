@@ -53,7 +53,7 @@ class BaseTest(unittest.TestCase):
                                       "OUTREACH_PROVIDER", "OUTREACH_API_KEY", "OUTREACH_CAMPAIGN",
                                       "GOOGLE_SERVICE_ACCOUNT_JSON", "PROVIDER_ORDER", "PATTERN_FIRST",
                                       "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "ALLOWED_EMAILS",
-                                      "RESEND_API_KEY", "RESEND_FROM", "NOTIFY_EMAIL", "LEADOCEAN_REVERIFY"]:
+                                      "RESEND_API_KEY", "RESEND_FROM", "NOTIFY_EMAIL", "LEADOCEAN_REVERIFY", "PLACES_LIMIT"]:
             os.environ.pop(env, None)
         os.environ["PATTERN_GUESS"] = "0"
         for p in ("HUNTER", "PROSPEO", "APOLLO", "LEADOCEAN"):
@@ -965,6 +965,80 @@ class ContactedTest(BaseTest):
         conn.commit(); conn.close()
         lead = self.client.post("/api/leads/contacted", json={"to": "bob@acme.io"}).json["leads"][0]
         self.assertEqual((lead["score"], lead["temp"]), (50, "warm"))
+
+
+class PlacesTest(BaseTest):
+    GOOGLE = {"places": [
+        {"id": "ChIJvikram", "displayName": {"text": "Vikram Dental and Orthodontics"},
+         "formattedAddress": "Opp. Geeta Mandir, Model Town, Jalandhar", "nationalPhoneNumber": "098725 95725",
+         "internationalPhoneNumber": "+91 98725 95725", "websiteUri": "https://www.vikramdental.com/",
+         "rating": 5.0, "userRatingCount": 386, "googleMapsUri": "https://maps.google.com/?cid=1",
+         "businessStatus": "OPERATIONAL", "primaryTypeDisplayName": {"text": "Dentist"}},
+        {"id": "ChIJnosite", "displayName": {"text": "Smile Care"}, "formattedAddress": "Jalandhar",
+         "internationalPhoneNumber": "+91 181 222 3333", "websiteUri": "https://www.facebook.com/smilecare",
+         "googleMapsUri": "https://maps.google.com/?cid=2"}],
+        "nextPageToken": "next1"}
+
+    def fake_post(self, status=200, body=None):
+        resp = mock.Mock(status_code=status)
+        resp.json.return_value = self.GOOGLE if body is None else body
+        return mock.patch("places.requests.post", return_value=resp)
+
+    def test_needs_key(self):
+        r = self.client.post("/api/places/search", json={"query": "dentist jalandhar"})
+        self.assertEqual(r.status_code, 400)
+
+    def test_search_save_and_dedupe(self):
+        os.environ["GOOGLE_PLACES_API_KEY"] = "fake"
+        with self.fake_post() as post:
+            r = self.client.post("/api/places/search", json={"query": "dental clinic in Jalandhar"})
+        self.assertEqual(r.status_code, 200, r.json)
+        self.assertEqual(post.call_args.kwargs["headers"]["X-Goog-Api-Key"], "fake")
+        self.assertIn("places.internationalPhoneNumber", post.call_args.kwargs["headers"]["X-Goog-FieldMask"])
+        p1, p2 = r.json["places"]
+        self.assertEqual((p1["domain"], p1["whatsapp"], p1["reviews"]), ("vikramdental.com", "919872595725", 386))
+        self.assertEqual((p2["domain"], p2["whatsapp"]), ("", ""))  # facebook page, landline
+        self.assertEqual((r.json["used"], r.json["next_page_token"]), (1, "next1"))
+
+        s = self.client.post("/api/places/save", json={"places": [p1, p2], "tag": "Dental"})
+        self.assertEqual((s.json["created"], s.json["skipped"]), (2, 0))
+        again = self.client.post("/api/places/save", json={"places": [p1]})
+        self.assertEqual((again.json["created"], again.json["skipped"]), (0, 1))
+
+        rows = self.client.get("/api/history?channel=gmaps").json
+        self.assertEqual(len(rows), 2)
+        vik = next(x for x in rows if x["first_name"].startswith("Vikram"))
+        self.assertEqual((vik["domain"], vik["status"], vik["source"], vik["tags"]), ("vikramdental.com", "phone", "gmaps", "gmaps,dental"))
+        self.assertEqual({c["channel"] for c in vik["channels"]}, {"gmaps", "whatsapp"})
+        self.assertIn("386 reviews", vik["notes"])
+        smile = next(x for x in rows if x["first_name"] == "Smile Care")
+        self.assertEqual(smile["domain"], "gmaps:ChIJnosite")
+
+        with self.fake_post():
+            r2 = self.client.post("/api/places/search", json={"query": "dental clinic in Jalandhar"})
+        self.assertTrue(all(p["saved"] for p in r2.json["places"]))
+
+    def test_monthly_limit(self):
+        os.environ["GOOGLE_PLACES_API_KEY"] = "fake"
+        os.environ["PLACES_LIMIT"] = "1"
+        with self.fake_post():
+            self.assertEqual(self.client.post("/api/places/search", json={"query": "dentist"}).status_code, 200)
+            r = self.client.post("/api/places/search", json={"query": "dentist"})
+        self.assertEqual(r.status_code, 429)
+        self.assertEqual(self.client.get("/api/places/usage").json["used"], 1)
+
+    def test_google_error_not_counted(self):
+        os.environ["GOOGLE_PLACES_API_KEY"] = "bad"
+        with self.fake_post(403, {"error": {"message": "API key not valid."}}):
+            r = self.client.post("/api/places/search", json={"query": "dentist"})
+        self.assertEqual(r.status_code, 502)
+        self.assertIn("API key not valid", r.json["error"])
+        self.assertEqual(self.client.get("/api/places/usage").json["used"], 0)
+
+    def test_settings_places(self):
+        r = self.client.post("/api/settings", json={"keys": {"GOOGLE_PLACES_API_KEY": "k"}, "places_limit": 500})
+        self.assertTrue(r.json["keys"]["GOOGLE_PLACES_API_KEY"])
+        self.assertEqual(r.json["places_limit"], 500)
 
 
 if __name__ == "__main__":

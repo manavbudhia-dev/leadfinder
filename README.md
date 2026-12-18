@@ -41,7 +41,7 @@ Resend is **not** used to email leads: its Acceptable Use Policy forbids cold ou
 ## Run
 
 ```bash
-cp .env.example .env      # fill in SECRET_KEY, ALLOWED_EMAILS, GOOGLE_*, LEADOCEAN_API_KEY, RESEND_*
+cp .env.example .env      # fill in SECRET_KEY, ALLOWED_EMAILS, GOOGLE_*, LEADOCEAN_API_KEY, RESEND_*, GOOGLE_PLACES_API_KEY
 docker compose --profile https up -d --build     # with Caddy + DOMAIN for HTTPS
 # or: pip install -r requirements.txt && python app.py   (dev, http://127.0.0.1:5000)
 python -m unittest discover tests -v             # all HTTP calls are mocked
@@ -67,6 +67,16 @@ Email or phone is required. The email is checked with Reoon when a key is set (o
 - `POST /api/leads/delete` with `{"leads": [{"first_name", "last_name", "domain"}]}` deletes leads and their stage/tags/notes. The UI waits 5 seconds (Undo) before sending it.
 - Every lead has a **score** (0-100) shown as Hot (70+), Warm (40+) or Cold. It is worked out from the email status, the stage and the inbound tag, unless you set Hot/Warm/Cold yourself or the website chat sends a `score`. `POST /api/leads/meta` takes `score` (`hot`, `warm`, `cold`, `auto` or a number) and changes only the fields you send. `/api/history` accepts `temp=hot|warm|cold` and `limit`.
 - `GET /api/leads/lookup?first=&last=&domain=` says whether a person is already saved; the Find page calls it while you type so you don't spend credits twice.
+
+## Local businesses from Google Maps
+
+The **Maps** page searches Google Maps through the official Places API (New), Text Search: type "dental clinic in Jalandhar", tick the businesses, **Save to My leads**. Each lead gets stage *New*, tags `gmaps` + your tag, phone, a WhatsApp link for Indian mobile numbers, the Maps link, and rating, reviews, website and address in its notes. A business already saved is marked and skipped.
+
+1. console.cloud.google.com → your project → enable **Places API (New)** and turn on billing (Google requires it even for free use).
+2. Credentials → Create API key → restrict it to Places API (New) (and to your server's IP if you like).
+3. Paste it in Settings → API keys → Google Places.
+
+One search = one Text Search call, up to 20 businesses ("Load 20 more" is another call). Asking for phone, website and rating puts it in Google's *Text Search Enterprise* SKU: 1,000 free calls a month, then billed by Google. `PLACES_LIMIT` (Settings → Monthly limits, default 1000) stops searches at that count each month. Endpoints: `POST /api/places/search` `{query, page_token}`, `POST /api/places/save` `{places, tag}`, `GET /api/places/usage`.
 
 ## Leads from Instagram, WhatsApp and LinkedIn
 

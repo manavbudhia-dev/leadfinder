@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#0b0d17">
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap">
-<link rel="stylesheet" href="style.css?v=2026.12.14-1"></head>
+<link rel="stylesheet" href="style.css?v=2026.12.18-1"></head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
 <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
@@ -41,6 +41,8 @@
 <symbol id="i-ig" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="5"/><circle cx="12" cy="12" r="4"/><path d="M17.5 6.5v.01"/></symbol>
 <symbol id="i-wa" viewBox="0 0 24 24"><path d="M3 21l1.7-4.6A8.5 8.5 0 1 1 8 19.6z"/><path d="M9 9.5c0 3 2.5 5.5 5.5 5.5l1.2-1.4-2-1-1 .8a4 4 0 0 1-2.1-2.1l.8-1-1-2z"/></symbol>
 <symbol id="i-li" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M8 10v7M8 7v.01M12 17v-4a2 2 0 0 1 4 0v4M12 10v7"/></symbol>
+<symbol id="i-pin" viewBox="0 0 24 24"><path d="M12 21s-7-6.2-7-12a7 7 0 0 1 14 0c0 5.8-7 12-7 12z"/><circle cx="12" cy="9" r="2.5"/></symbol>
+<symbol id="i-phone" viewBox="0 0 24 24"><path d="M5 3h4l2 5-2.5 1.5a11 11 0 0 0 6 6L16 13l5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 5a2 2 0 0 1 2-2z"/></symbol>
 <symbol id="i-chat" viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4z"/></symbol>
 <symbol id="i-logout" viewBox="0 0 24 24"><path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 17l5-5-5-5M15 12H3"/></symbol>
 </svg>
@@ -52,6 +54,7 @@
   <span class="nav-k" aria-hidden="true"></span>
   <a href="#/find" data-page="find"><svg class="i" viewBox="0 0 24 24"><use href="#i-search"/></svg><span>Find email</span></a>
   <a href="#/leads" data-page="leads"><svg class="i" viewBox="0 0 24 24"><use href="#i-leads"/></svg><span>My leads</span><em class="nb" id="nav-count"></em></a>
+  <a href="#/maps" data-page="maps"><svg class="i" viewBox="0 0 24 24"><use href="#i-pin"/></svg><span>Maps</span></a>
   <a href="#/bulk" data-page="bulk"><svg class="i" viewBox="0 0 24 24"><use href="#i-file"/></svg><span>Bulk upload</span></a>
   <a href="#/dash" data-page="dash"><svg class="i" viewBox="0 0 24 24"><use href="#i-dash"/></svg><span>Dashboard</span></a>
   <a href="#/auto" data-page="auto"><svg class="i" viewBox="0 0 24 24"><use href="#i-bolt"/></svg><span>Automation</span></a>
@@ -125,13 +128,40 @@
      <button type="button" class="chip" data-f="temp:warm">Warm</button>
      <button type="button" class="chip" data-f="temp:cold">Cold</button>
     </div>
-    <label class="sel"><select id="leads-channel" aria-label="Source"><option value="">All sources</option><option value="instagram">Instagram</option><option value="whatsapp">WhatsApp</option><option value="linkedin">LinkedIn</option><option value="website">Website chat</option><option value="finder">Email finder</option></select><svg class="i" viewBox="0 0 24 24"><use href="#i-down"/></svg></label>
+    <label class="sel"><select id="leads-channel" aria-label="Source"><option value="">All sources</option><option value="instagram">Instagram</option><option value="whatsapp">WhatsApp</option><option value="linkedin">LinkedIn</option><option value="gmaps">Google Maps</option><option value="website">Website chat</option><option value="finder">Email finder</option></select><svg class="i" viewBox="0 0 24 24"><use href="#i-down"/></svg></label>
     <label class="sel"><select id="leads-stage" aria-label="Stage"><option value="">Any stage</option><option value="none">New</option><option value="interested">Interested</option><option value="contacted">Contacted</option><option value="replied">Replied</option><option value="closed">Closed</option></select><svg class="i" viewBox="0 0 24 24"><use href="#i-down"/></svg></label>
    </div>
    <div class="card flush">
     <div class="lh" id="leads-head"><label class="ck"><input type="checkbox" id="leads-all" aria-label="Select all"><i></i></label><span>Lead</span><span>Email</span><span>Status</span><span>Score</span><span>Stage</span><span></span></div>
     <div class="list" id="leads-list"></div>
     <div id="leads-more" class="more"></div>
+   </div>
+  </section>
+
+  <!-- ================= GOOGLE MAPS ================= -->
+  <section class="page" data-page="maps" id="p-maps">
+   <div class="ph1"><h1>Find businesses on Google Maps</h1><p>Search the way you would on Google Maps. Tick the ones you like and save them to My leads.</p></div>
+   <div class="card">
+    <form id="maps-form" class="ff mf" novalidate>
+     <label class="fld wide"><span>What and where</span><input id="maps-q" type="search" placeholder="e.g. dental clinic in Jalandhar" autocomplete="off" enterkeyhint="search"></label>
+     <label class="fld"><span>Tag <em>optional</em></span><input id="maps-tag" placeholder="e.g. dental" autocomplete="off" autocapitalize="none"></label>
+     <button id="maps-btn" type="submit" class="btn p big"><svg class="i" viewBox="0 0 24 24"><use href="#i-search"/></svg><span>Search</span></button>
+    </form>
+    <p class="hint" id="maps-usage"></p>
+    <p id="maps-msg" class="msg"></p>
+   </div>
+   <div class="card flush" id="maps-card" hidden>
+    <div class="ch2 mbar">
+     <label class="ck txt"><input type="checkbox" id="maps-all"><i></i>Select all</label>
+     <div class="mopts">
+      <label class="ck txt"><input type="checkbox" id="maps-phone" checked><i></i>Has phone</label>
+      <label class="ck txt"><input type="checkbox" id="maps-hide"><i></i>Hide saved</label>
+      <label class="sel sm"><select id="maps-minrev" aria-label="Minimum reviews"><option value="0">Any reviews</option><option value="10">10+ reviews</option><option value="50">50+ reviews</option><option value="100">100+ reviews</option></select><svg class="i" viewBox="0 0 24 24"><use href="#i-down"/></svg></label>
+     </div>
+     <button type="button" class="btn p" id="maps-save" disabled><svg class="i" viewBox="0 0 24 24"><use href="#i-plus"/></svg><span>Save 0</span></button>
+    </div>
+    <div class="list" id="maps-list"></div>
+    <div class="more" id="maps-more"></div>
    </div>
   </section>
 
@@ -242,9 +272,11 @@
      <label class="fld"><span>Apollo <em>backup</em><i class="kst" id="cs-apollo"></i></span><input type="password" id="key-APOLLO_API_KEY" autocomplete="off"></label>
      <label class="fld"><span>Prospeo <em>backup</em><i class="kst" id="cs-prospeo"></i></span><input type="password" id="key-PROSPEO_API_KEY" autocomplete="off"></label>
      <label class="fld"><span>Hunter <em>backup</em><i class="kst" id="cs-hunter"></i></span><input type="password" id="key-HUNTER_API_KEY" autocomplete="off"></label>
+     <label class="fld"><span>Google Places <em>for the Google Maps page</em><i class="kst" id="cs-places"></i></span><input type="password" id="key-GOOGLE_PLACES_API_KEY" autocomplete="off"></label>
     </div></div>
    <div class="card"><div class="ch2"><h2>Monthly credit limits</h2></div><p class="hint">Copy the real numbers from each provider’s dashboard. LeadOcean free plan: 1000 once.</p>
-    <div class="g4"><label class="fld"><span>LeadOcean</span><input type="number" id="lim-leadocean" min="0" inputmode="numeric"></label><label class="fld"><span>Apollo</span><input type="number" id="lim-apollo" min="0" inputmode="numeric"></label><label class="fld"><span>Prospeo</span><input type="number" id="lim-prospeo" min="0" inputmode="numeric"></label><label class="fld"><span>Hunter</span><input type="number" id="lim-hunter" min="0" inputmode="numeric"></label></div></div>
+    <div class="g4"><label class="fld"><span>LeadOcean</span><input type="number" id="lim-leadocean" min="0" inputmode="numeric"></label><label class="fld"><span>Apollo</span><input type="number" id="lim-apollo" min="0" inputmode="numeric"></label><label class="fld"><span>Prospeo</span><input type="number" id="lim-prospeo" min="0" inputmode="numeric"></label><label class="fld"><span>Hunter</span><input type="number" id="lim-hunter" min="0" inputmode="numeric"></label></div>
+    <label class="fld"><span>Google Maps searches a month <em>1000 are free on Google's side; each search brings up to 20 businesses</em></span><input type="number" id="lim-places" min="0" inputmode="numeric"></label></div>
    <div class="card"><div class="ch2"><h2>Email alerts (Resend)</h2></div><p class="hint">Sends sign-in codes and alerts to you. Not for emailing leads — use Instantly, Smartlead or lemlist for that.</p>
     <div class="g2 tight"><label class="fld"><span>Resend API key</span><input type="password" id="rs-key" autocomplete="off" placeholder="re_…"></label><label class="fld"><span>From <em>verified domain</em></span><input id="rs-from" placeholder="LeadFinder &lt;alerts@yourdomain.com&gt;"></label></div>
     <label class="fld"><span>Send alerts to <em>comma separated</em></span><input id="rs-to" placeholder="you@yourdomain.com" inputmode="email"></label>
@@ -294,5 +326,5 @@
 <!-- confirm dialog -->
 <div class="modal" id="confirm" hidden role="alertdialog" aria-modal="true" aria-labelledby="cf-t"><div class="mbox"><b id="cf-t"></b><p id="cf-p"></p><div class="row gap end"><button type="button" class="btn" id="cf-no">Cancel</button><button type="button" class="btn danger" id="cf-yes">Delete</button></div></div></div>
 <div id="toasts" role="status" aria-live="polite"></div>
-<script src="app.js?v=2026.12.14-1"></script>
+<script src="app.js?v=2026.12.18-1"></script>
 </body></html>

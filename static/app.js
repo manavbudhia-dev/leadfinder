@@ -14,8 +14,8 @@ const debounce = (fn, ms) => { let t; const d = (...a) => { clearTimeout(t); t =
 const icon = (name, cls = "") => `<svg class="i ${cls}" viewBox="0 0 24 24"><use href="#i-${name}"/></svg>`;
 
 const PROVIDERS = ["leadocean", "apollo", "prospeo", "hunter"];
-const KEY_ENVS = ["LEADOCEAN_API_KEY", "REOON_API_KEY", "HUNTER_API_KEY", "PROSPEO_API_KEY", "APOLLO_API_KEY"];
-const PNAME = { leadocean: "LeadOcean", apollo: "Apollo", prospeo: "Prospeo", hunter: "Hunter", pattern: "Pattern guess", cache: "Saved", instagram: "Instagram", whatsapp: "WhatsApp", linkedin: "LinkedIn", "website-chat": "Website chat" };
+const KEY_ENVS = ["LEADOCEAN_API_KEY", "REOON_API_KEY", "HUNTER_API_KEY", "PROSPEO_API_KEY", "APOLLO_API_KEY", "GOOGLE_PLACES_API_KEY"];
+const PNAME = { leadocean: "LeadOcean", apollo: "Apollo", prospeo: "Prospeo", hunter: "Hunter", pattern: "Pattern guess", cache: "Saved", instagram: "Instagram", whatsapp: "WhatsApp", linkedin: "LinkedIn", "website-chat": "Website chat", gmaps: "Google Maps" };
 const pname = (p) => PNAME[p] || cap(p || "");
 const STATUS = { valid: "Verified", risky: "Unsure", not_found: "Not found", invalid: "Invalid", phone: "Phone only", social: "No email yet" };
 const STAGE = { "": "New", interested: "Interested", contacted: "Contacted", replied: "Replied", closed: "Closed" };
@@ -24,13 +24,14 @@ const AV = ["#7c6cf5", "#ec4899", "#3b82f6", "#16a34a", "#f59e0b", "#06b6d4", "#
 const avColor = (s) => AV[[...String(s)].reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 7) % AV.length];
 const initials = (f, l) => ((f || "?")[0] + ((l || "")[0] || "")).toUpperCase();
 const fullName = (r) => `${r.first_name || ""} ${r.last_name || ""}`.trim() || r.email || "Unknown";
-const CH = { instagram: ["Instagram", "ig"], whatsapp: ["WhatsApp", "wa"], linkedin: ["LinkedIn", "li"] };
+const CH = { instagram: ["Instagram", "ig"], whatsapp: ["WhatsApp", "wa"], linkedin: ["LinkedIn", "li"], gmaps: ["Google Maps", "pin"] };
 function company(r) {
   const d = r.domain || "", [kind, handle] = d.includes(":") ? [d.slice(0, d.indexOf(":")), d.slice(d.indexOf(":") + 1)] : ["", ""];
   if (d === "phone" || kind === "phone") return "Phone lead";
   if (kind === "instagram") return handle.startsWith("id:") ? "Instagram" : "Instagram · @" + handle;
   if (kind === "whatsapp") return "WhatsApp · +" + handle;
   if (kind === "linkedin") return "LinkedIn";
+  if (kind === "gmaps") return "Google Maps";
   return d;
 }
 const chBadges = (r) => (r.channels || []).filter((c) => CH[c.channel] && c.url).map((c) => `<a class="ch-${c.channel}" href="${esc(c.url)}" target="_blank" rel="noopener" title="Open ${CH[c.channel][0]}" aria-label="Open ${CH[c.channel][0]}">${icon(CH[c.channel][1])}</a>`).join("");
@@ -176,7 +177,7 @@ matchMedia("(prefers-color-scheme: light)").addEventListener("change", (e) => {
 // =====================================================================
 // router (hash pages) + nav pill
 // =====================================================================
-const PAGES = ["find", "leads", "bulk", "dash", "auto", "settings", "save"];
+const PAGES = ["find", "leads", "maps", "bulk", "dash", "auto", "settings", "save"];
 let page = null;
 function moveNav() {
   const nav = $("nav"), on = nav.querySelector("a.on"), k = nav.querySelector(".nav-k");
@@ -194,10 +195,10 @@ function route() {
   $$("#nav a").forEach((a) => { const on = a.dataset.page === next; a.classList.toggle("on", on); if (on) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); });
   moveNav();
   if (changed) window.scrollTo({ top: 0, behavior: "instant" in window ? "instant" : "auto" });
-  document.title = { find: "Find email", leads: "My leads", bulk: "Bulk upload", dash: "Dashboard", auto: "Automation", settings: "Settings", save: "Save LinkedIn lead" }[next] + " · LeadFinder";
+  document.title = { find: "Find email", leads: "My leads", maps: "Google Maps", bulk: "Bulk upload", dash: "Dashboard", auto: "Automation", settings: "Settings", save: "Save LinkedIn lead" }[next] + " · LeadFinder";
   if (next !== "leads") clearSelection();
   requestAnimationFrame(() => $$(`.page.on .seg`).forEach(moveKnob));
-  ({ save: loadSave, find: loadRecent, leads: () => loadLeads(), bulk: loadJobsList, dash: loadDashboard, auto: loadAutomation, settings: () => loadSettings().catch((e) => setMsg($("settings-msg"), e.message, "err")) })[next]();
+  ({ save: loadSave, find: loadRecent, leads: () => loadLeads(), maps: loadMaps, bulk: loadJobsList, dash: loadDashboard, auto: loadAutomation, settings: () => loadSettings().catch((e) => setMsg($("settings-msg"), e.message, "err")) })[next]();
 }
 const go = (name) => { if (location.hash === "#/" + name) route(); else location.hash = "#/" + name; };
 window.addEventListener("hashchange", route);
@@ -234,6 +235,90 @@ async function loadAlerts() {
 }
 
 // =====================================================================
+// Google Maps: search local businesses (Places API) and save them as leads
+// =====================================================================
+const M = { rows: [], token: "", query: "", sel: new Set(), busy: false };
+async function loadMaps() {
+  try {
+    const u = await api("/api/places/usage");
+    $("maps-usage").textContent = u.key_set ? `${u.used} of ${u.limit} searches used this month. Each search brings up to 20 businesses.`
+      : "Add a Google Places API key in Settings to start.";
+  } catch (e) { /* hint only */ }
+  if (!M.query) setTimeout(() => $("maps-q").focus(), 50);
+}
+function mapsVisible() {
+  const minRev = +$("maps-minrev").value, needPhone = $("maps-phone").checked, hideSaved = $("maps-hide").checked;
+  return M.rows.filter((p) => (p.reviews || 0) >= minRev && (!needPhone || p.phone) && (!hideSaved || !p.saved));
+}
+function mapsRow(p, i) {
+  const sel = M.sel.has(p.id), tel = (p.phone || "").replace(/[^\d+]/g, "");
+  const bits = [esc(p.category), p.rating ? `<span class="rt">★ ${esc(p.rating)}</span> (${esc(p.reviews)})` : "No reviews", p.open ? "" : "Closed"].filter(Boolean);
+  return `<div class="item mp${p.saved ? " dim" : ""}" data-id="${esc(p.id)}" style="animation-delay:${Math.min(i, 12) * 25}ms">
+   <label class="ck"><input type="checkbox" class="mck"${sel ? " checked" : ""}${p.saved ? " disabled" : ""} aria-label="Select ${esc(p.name)}"><i></i></label>
+   <div class="grow"><b>${esc(p.name)}${p.saved ? '<span class="sv">Saved</span>' : ""}</b>
+    <small>${bits.join(" · ")}</small><small>${esc(p.address)}</small>
+    <div class="lk">${tel ? `<a href="tel:${esc(tel)}">${icon("phone")}${esc(p.phone_local || p.phone)}</a>` : ""}${p.whatsapp ? `<a href="https://wa.me/${esc(p.whatsapp)}" target="_blank" rel="noopener">${icon("wa")}WhatsApp</a>` : ""}${p.website ? `<a href="${esc(p.website)}" target="_blank" rel="noopener">${icon("globe")}Website</a>` : ""}${p.maps_url ? `<a href="${esc(p.maps_url)}" target="_blank" rel="noopener">${icon("pin")}Maps</a>` : ""}</div>
+   </div></div>`;
+}
+function renderMaps() {
+  const rows = mapsVisible();
+  $("maps-card").hidden = !M.rows.length;
+  $("maps-list").innerHTML = rows.length ? rows.map(mapsRow).join("")
+    : `<div class="empty">${M.rows.length ? "Nothing matches these filters." : ""}</div>`;
+  $("maps-more").innerHTML = M.token ? '<button type="button" class="btn" id="maps-next">Load 20 more</button>' : "";
+  const nx = $("maps-next"); if (nx) nx.addEventListener("click", () => mapsSearch(true));
+  paintMapsSel();
+}
+function paintMapsSel() {
+  const pickable = mapsVisible().filter((p) => !p.saved), n = M.sel.size;
+  $("maps-save").disabled = !n;
+  $("maps-save").querySelector("span").textContent = `Save ${n} to My leads`;
+  $("maps-all").checked = pickable.length > 0 && pickable.every((p) => M.sel.has(p.id));
+}
+async function mapsSearch(more) {
+  if (M.busy) return;
+  const q = $("maps-q").value.trim();
+  if (!more) { if (q.length < 3) { setMsg($("maps-msg"), "Type what and where, e.g. dental clinic in Jalandhar.", "err"); return; } M.query = q; M.token = ""; }
+  M.busy = true; setMsg($("maps-msg"), "");
+  if (!more) $("maps-btn").classList.add("busy");
+  try {
+    const r = await postJson("/api/places/search", { query: M.query, page_token: more ? M.token : "" }, { quiet: true });
+    if (!more) { M.rows = []; M.sel.clear(); }
+    const seen = new Set(M.rows.map((p) => p.id));
+    M.rows.push(...r.places.filter((p) => !seen.has(p.id)));
+    M.token = r.next_page_token || "";
+    $("maps-usage").textContent = `${r.used} of ${r.limit} searches used this month. Each search brings up to 20 businesses.`;
+    if (!M.rows.length) setMsg($("maps-msg"), "Google found nothing for that. Try other words.", "err");
+    renderMaps();
+  } catch (e) { setMsg($("maps-msg"), e.message, "err"); }
+  finally { M.busy = false; $("maps-btn").classList.remove("busy"); }
+}
+$("maps-form").addEventListener("submit", (e) => { e.preventDefault(); mapsSearch(false); });
+["maps-phone", "maps-hide", "maps-minrev"].forEach((id) => $(id).addEventListener("change", () => {
+  const vis = new Set(mapsVisible().map((p) => p.id)); M.sel.forEach((id2) => { if (!vis.has(id2)) M.sel.delete(id2); }); renderMaps();
+}));
+$("maps-list").addEventListener("change", (e) => {
+  const cb = e.target.closest(".mck"); if (!cb) return;
+  const id = cb.closest(".mp").dataset.id;
+  if (cb.checked) M.sel.add(id); else M.sel.delete(id);
+  paintMapsSel();
+});
+$("maps-all").addEventListener("change", () => {
+  const pick = mapsVisible().filter((p) => !p.saved);
+  if ($("maps-all").checked) pick.forEach((p) => M.sel.add(p.id)); else M.sel.clear();
+  renderMaps();
+});
+$("maps-save").addEventListener("click", async () => {
+  const picked = M.rows.filter((p) => M.sel.has(p.id));
+  if (!picked.length) return;
+  try {
+    const r = await postJson("/api/places/save", { places: picked, tag: $("maps-tag").value.trim() });
+    picked.forEach((p) => { p.saved = true; }); M.sel.clear(); renderMaps(); refreshCount();
+    toast(`${r.created} saved to My leads${r.skipped ? `, ${r.skipped} were already there` : ""}`);
+  } catch (e) { setMsg($("maps-msg"), e.message, "err"); }
+});
+
+// =====================================================================
 // settings
 // =====================================================================
 let settings = null;
@@ -247,6 +332,9 @@ async function loadSettings() {
     if (on && p !== "reoon") active++;
     if (el) { el.className = "kst" + (on ? " on" : ""); el.textContent = on ? "Connected" : "Not set"; }
   });
+  const pl = !!s.keys.GOOGLE_PLACES_API_KEY;
+  $("cs-places").className = "kst" + (pl ? " on" : ""); $("cs-places").textContent = pl ? "Connected" : "Not set";
+  $("lim-places").value = s.places_limit;
   $("src-active").textContent = `${active} source${active === 1 ? "" : "s"} on`;
   PROVIDERS.forEach((p) => { if ($("lim-" + p)) $("lim-" + p).value = s.limits[p]; });
   $("flag-pattern").checked = s.flags.pattern_guess;
@@ -270,7 +358,7 @@ $("save-settings").addEventListener("click", async () => {
   const limits = {};
   PROVIDERS.forEach((p) => { limits[p] = $("lim-" + p).value; });
   const payload = {
-    keys, limits,
+    keys, limits, places_limit: $("lim-places").value,
     provider_order: $("provider-order").value.trim() || PROVIDERS.join(","),
     flags: { pattern_guess: $("flag-pattern").checked, push_valid: $("flag-push").checked, pattern_first: $("flag-pattern-first").checked, leadocean_reverify: $("flag-lo-reverify").checked },
     notify: { from: $("rs-from").value.trim(), to: $("rs-to").value.trim(), events: $$(".rs-ev").filter((c) => c.checked).map((c) => c.value) },

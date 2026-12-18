@@ -45,12 +45,13 @@ import lead_pipeline as lp
 import linkedin
 import notify
 import outreach
+import places
 import settings_store
 import sheets
 import throttle
 
 app = Flask(__name__, static_folder="static", static_url_path="")
-APP_VERSION = "2026.12.13-ui"
+APP_VERSION = "2026.12.18-maps"
 app.config["SECRET_KEY"] = os.getenv("SECRET_KEY") or os.urandom(32)
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
@@ -78,7 +79,8 @@ CREATE TABLE IF NOT EXISTS schedules (
     sheet_id TEXT, enabled INTEGER, last_run TEXT, last_job_id TEXT);
 """
 
-KEY_ENVS = ["LEADOCEAN_API_KEY", "REOON_API_KEY", "APOLLO_API_KEY", "PROSPEO_API_KEY", "HUNTER_API_KEY"]
+KEY_ENVS = ["LEADOCEAN_API_KEY", "REOON_API_KEY", "APOLLO_API_KEY", "PROSPEO_API_KEY", "HUNTER_API_KEY",
+            "GOOGLE_PLACES_API_KEY"]
 PUBLIC_PATHS = {"/login", "/api/login", "/healthz", "/style.css"} | auth.PUBLIC_PATHS
 PIPELINE_VALUES = {"", "contacted", "replied", "interested", "closed"}
 LOGIN_MAX_FAILS = 5
@@ -594,6 +596,7 @@ def get_settings():
         "login": {"google": auth.google_enabled(), "email": auth.email_login_enabled(),
                   "password": auth.password_enabled(), "allowed": auth.allowed_list()},
         "provider_order": lp.provider_order(),
+        "places_limit": places.limit(),
         "flags": {"pattern_guess": os.getenv("PATTERN_GUESS", "1") == "1",
                   "pattern_first": pattern_first(),
                   "leadocean_reverify": os.getenv("LEADOCEAN_REVERIFY", "0") == "1",
@@ -635,6 +638,13 @@ def save_settings():
                 return jsonify({"error": f"{name} limit must be a number."}), 400
             os.environ[limit_env] = str(n)
             persisted[limit_env] = str(n)
+    if "places_limit" in body:
+        try:
+            n = max(0, int(body["places_limit"]))
+        except (TypeError, ValueError):
+            return jsonify({"error": "Google Maps limit must be a number."}), 400
+        os.environ["PLACES_LIMIT"] = str(n)
+        persisted["PLACES_LIMIT"] = str(n)
     if "provider_order" in body:
         order = body["provider_order"]
         if isinstance(order, str):
@@ -846,7 +856,7 @@ def history_rows(q, status, pipeline="", temp="", limit=0, channel=""):
         sql += " AND l.source LIKE 'website%'"
     elif channel == "finder":
         sql += " AND l.source IN ('leadocean','apollo','prospeo','hunter','pattern','cache','')"
-    elif channel in ("instagram", "whatsapp", "linkedin"):
+    elif channel in ("instagram", "whatsapp", "linkedin", "gmaps"):
         sql += (" AND (l.source=? OR EXISTS (SELECT 1 FROM lead_channels c WHERE c.channel=? AND "
                 "c.first_name=l.first_name AND c.last_name=l.last_name AND c.domain=l.domain))")
         params += [channel, channel]
@@ -1558,6 +1568,118 @@ def stats():
         temps[r["temp"]] += 1
     return jsonify({"status_counts": status_counts, "pipeline_counts": pipeline_counts,
                     "temp_counts": temps, "daily": daily})
+
+
+# ------------------------------------------------------------------ Google Maps (Places API)
+def _places_saved(conn, ids):
+    if not ids:
+        return set()
+    marks = ",".join("?" * len(ids))
+    return {r[0] for r in conn.execute(
+        f"SELECT c.handle FROM lead_channels c JOIN leads l ON l.first_name=c.first_name AND "
+        f"l.last_name=c.last_name AND l.domain=c.domain WHERE c.channel='gmaps' AND c.handle IN ({marks})", ids)}
+
+
+@app.post("/api/places/search")
+def places_search():
+    """Search Google Maps for local businesses: {"query": "dental clinic in Jalandhar", "page_token": ""}.
+    One call = up to 20 places, counted against PLACES_LIMIT for the month."""
+    body = request.get_json(silent=True) or {}
+    query = " ".join(_clip(body.get("query"), 200).split())
+    token = _clip(body.get("page_token"), 2000)
+    if len(query) < 3:
+        return jsonify({"error": "Type what to search, e.g. dental clinic in Jalandhar."}), 400
+    if not places.key():
+        return jsonify({"error": "Add your Google Places API key in Settings first."}), 400
+    conn = db()
+    try:
+        n, cap = places.used(conn), places.limit()
+        if n >= cap:
+            return jsonify({"error": f"This month's Google Maps limit ({cap} searches) is used up. "
+                                     "Raise it in Settings if you are fine paying Google for more."}), 429
+        try:
+            found, next_token = places.search(query, token)
+        except places.PlacesError as e:
+            return jsonify({"error": str(e)}), 502
+        places.count_call(conn)
+        saved = _places_saved(conn, [p["id"] for p in found if p["id"]])
+        for p in found:
+            p["saved"] = p["id"] in saved
+        return jsonify({"places": found, "next_page_token": next_token, "used": n + 1, "limit": cap})
+    finally:
+        conn.close()
+
+
+@app.get("/api/places/usage")
+def places_usage():
+    conn = db()
+    try:
+        return jsonify({"used": places.used(conn), "limit": places.limit(), "key_set": bool(places.key())})
+    finally:
+        conn.close()
+
+
+@app.post("/api/places/save")
+def places_save():
+    """Save businesses picked from a Google Maps search as leads (stage New, tag gmaps + optional tag).
+    Body: {"places": [{id, name, address, phone, whatsapp, website, domain, instagram, rating, reviews,
+    maps_url, category}], "tag": "dental"}. A place already saved is skipped."""
+    body = request.get_json(silent=True) or {}
+    items = body.get("places") or []
+    if not isinstance(items, list) or not items:
+        return jsonify({"error": "Pick at least one business."}), 400
+    tag = re.sub(r"[^a-z0-9 -]", "", _clip(body.get("tag"), 40).lower()).strip().replace(" ", "-")
+    now = datetime.now().isoformat(timespec="seconds")
+    created, skipped, out = 0, 0, []
+    conn = db()
+    try:
+        for p in items[:200]:
+            if not isinstance(p, dict):
+                continue
+            pid = _clip(p.get("id"), 300)
+            name = " ".join(_clip(p.get("name"), 120).split())
+            if not pid or not name or not re.fullmatch(r"[A-Za-z0-9_-]+", pid):
+                continue
+            if _places_saved(conn, [pid]):
+                skipped += 1
+                continue
+            domain = places.domain_of(p.get("website")) or f"gmaps:{pid}"
+            key = (name, "", domain)
+            if conn.execute("SELECT 1 FROM leads WHERE first_name=? AND last_name=? AND domain=?", key).fetchone():
+                key = (name, "", f"gmaps:{pid}")  # same name on the same site (a chain branch): keep both
+            phone = "".join(ch for ch in _clip(p.get("phone"), 32) if ch.isdigit() or ch == "+")
+            wa = places.mobile_in(phone)
+            ig = _clip(p.get("instagram"), 30).lower()
+            maps_url = _clip(p.get("maps_url"), 300)
+            if not maps_url.startswith("https://"):
+                maps_url = ""
+            status = "phone" if phone else "social"
+            conn.execute("INSERT OR REPLACE INTO leads VALUES (?,?,?,?,?,?,?)", (*key, None, status, "gmaps", now))
+            chans = [("gmaps", pid, maps_url)]
+            if wa:
+                chans.append(("whatsapp", wa, profile_url("whatsapp", wa)))
+            if phone and len(_digits(phone)) >= 8:
+                chans.append(("phone", _digits(phone), ""))
+            if ig and re.fullmatch(r"[a-z0-9._]{1,30}", ig):
+                chans.append(("instagram", ig, profile_url("instagram", ig)))
+            for ch, handle, url in chans:
+                conn.execute("INSERT OR IGNORE INTO lead_channels VALUES (?,?,?,?,?,?,?)", (ch, handle, *key, url, now))
+            line = [f"[{datetime.now():%Y-%m-%d %H:%M}] Google Maps"]
+            rating = p.get("rating")
+            for label, val in (("category", _clip(p.get("category"), 60)), ("phone", phone),
+                               ("rating", f"{rating} ({int(p.get('reviews') or 0)} reviews)" if rating else ""),
+                               ("website", _clip(p.get("website"), 200)), ("address", _clip(p.get("address"), 250)),
+                               ("maps", maps_url)):
+                if val:
+                    line.append(f"{label}: {val}")
+            tags = ",".join(t for t in ("gmaps", tag) if t)
+            save_meta(conn, key, "", tags, " | ".join(line), None)
+            created += 1
+            out.append({"id": pid, "first_name": key[0], "last_name": "", "domain": key[2]})
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({"ok": True, "created": created, "skipped": skipped, "leads": out})
 
 
 @app.get("/api/sample.csv")

@@ -11,4 +11,6 @@ for i in $(seq 1 15); do
   sleep 2
 done
 echo "LeadFinder did not answer /healthz within 30 seconds"
+docker compose ps -a
+docker compose logs --tail 60
 exit 1

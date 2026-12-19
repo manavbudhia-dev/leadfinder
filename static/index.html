@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#0b0d17">
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap">
-<link rel="stylesheet" href="style.css?v=2026.12.18-1"></head>
+<link rel="stylesheet" href="style.css?v=2026.12.19-1"></head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
 <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
@@ -55,6 +55,7 @@
   <a href="#/find" data-page="find"><svg class="i" viewBox="0 0 24 24"><use href="#i-search"/></svg><span>Find email</span></a>
   <a href="#/leads" data-page="leads"><svg class="i" viewBox="0 0 24 24"><use href="#i-leads"/></svg><span>My leads</span><em class="nb" id="nav-count"></em></a>
   <a href="#/maps" data-page="maps"><svg class="i" viewBox="0 0 24 24"><use href="#i-pin"/></svg><span>Maps</span></a>
+  <a href="#/insta" data-page="insta"><svg class="i" viewBox="0 0 24 24"><use href="#i-ig"/></svg><span>Instagram</span></a>
   <a href="#/bulk" data-page="bulk"><svg class="i" viewBox="0 0 24 24"><use href="#i-file"/></svg><span>Bulk upload</span></a>
   <a href="#/dash" data-page="dash"><svg class="i" viewBox="0 0 24 24"><use href="#i-dash"/></svg><span>Dashboard</span></a>
   <a href="#/auto" data-page="auto"><svg class="i" viewBox="0 0 24 24"><use href="#i-bolt"/></svg><span>Automation</span></a>
@@ -162,6 +163,34 @@
     </div>
     <div class="list" id="maps-list"></div>
     <div class="more" id="maps-more"></div>
+   </div>
+  </section>
+
+  <!-- ================= INSTAGRAM ================= -->
+  <section class="page" data-page="insta" id="p-insta">
+   <div class="ph1"><h1>Instagram accounts</h1><p>Copy a profile link in Instagram (⋯ → Copy profile URL) and paste it here, or paste many handles at once. See followers and recent posts, then save the good ones to My leads.</p></div>
+   <div class="card">
+    <form id="ig-form" novalidate>
+     <label class="fld"><span>Handles or profile links <em>one per line, up to 30</em></span><textarea id="ig-text" rows="4" autocapitalize="none" autocomplete="off" spellcheck="false" placeholder="@mansibakestudio&#10;https://www.instagram.com/some_home_baker/"></textarea></label>
+     <div class="ff mf igrow">
+      <label class="fld"><span>Tag</span><input id="ig-tag" value="home-baker" autocomplete="off" autocapitalize="none"></label>
+      <button type="button" class="btn big" id="ig-paste"><svg class="i" viewBox="0 0 24 24"><use href="#i-plus"/></svg><span>Paste link</span></button>
+      <button id="ig-btn" type="submit" class="btn p big"><svg class="i" viewBox="0 0 24 24"><use href="#i-search"/></svg><span>Look up</span></button>
+     </div>
+    </form>
+    <p class="hint" id="ig-hint"></p>
+    <p id="ig-msg" class="msg"></p>
+   </div>
+   <div class="card flush" id="ig-card" hidden>
+    <div class="ch2 mbar">
+     <label class="ck txt"><input type="checkbox" id="ig-all"><i></i>Select all</label>
+     <div class="mopts">
+      <label class="ck txt"><input type="checkbox" id="ig-hide"><i></i>Hide saved</label>
+      <label class="sel sm"><select id="ig-minf" aria-label="Minimum followers"><option value="0">Any followers</option><option value="500">500+ followers</option><option value="1000">1,000+ followers</option><option value="5000">5,000+ followers</option></select><svg class="i" viewBox="0 0 24 24"><use href="#i-down"/></svg></label>
+     </div>
+     <button type="button" class="btn p" id="ig-save" disabled><svg class="i" viewBox="0 0 24 24"><use href="#i-plus"/></svg><span>Save 0</span></button>
+    </div>
+    <div class="list" id="ig-list"></div>
    </div>
   </section>
 
@@ -273,6 +302,8 @@
      <label class="fld"><span>Prospeo <em>backup</em><i class="kst" id="cs-prospeo"></i></span><input type="password" id="key-PROSPEO_API_KEY" autocomplete="off"></label>
      <label class="fld"><span>Hunter <em>backup</em><i class="kst" id="cs-hunter"></i></span><input type="password" id="key-HUNTER_API_KEY" autocomplete="off"></label>
      <label class="fld"><span>Google Places <em>for the Google Maps page</em><i class="kst" id="cs-places"></i></span><input type="password" id="key-GOOGLE_PLACES_API_KEY" autocomplete="off"></label>
+     <label class="fld"><span>Instagram account ID <em>your Business account's IG user id, for the Instagram page</em><i class="kst" id="cs-igid"></i></span><input type="password" id="key-IG_USER_ID" autocomplete="off" inputmode="numeric"></label>
+     <label class="fld"><span>Instagram token <em>Facebook Login token with instagram_basic</em><i class="kst" id="cs-igtok"></i></span><input type="password" id="key-IG_GRAPH_TOKEN" autocomplete="off"></label>
     </div></div>
    <div class="card"><div class="ch2"><h2>Monthly credit limits</h2></div><p class="hint">Copy the real numbers from each provider’s dashboard. LeadOcean free plan: 1000 once.</p>
     <div class="g4"><label class="fld"><span>LeadOcean</span><input type="number" id="lim-leadocean" min="0" inputmode="numeric"></label><label class="fld"><span>Apollo</span><input type="number" id="lim-apollo" min="0" inputmode="numeric"></label><label class="fld"><span>Prospeo</span><input type="number" id="lim-prospeo" min="0" inputmode="numeric"></label><label class="fld"><span>Hunter</span><input type="number" id="lim-hunter" min="0" inputmode="numeric"></label></div>
@@ -326,5 +357,5 @@
 <!-- confirm dialog -->
 <div class="modal" id="confirm" hidden role="alertdialog" aria-modal="true" aria-labelledby="cf-t"><div class="mbox"><b id="cf-t"></b><p id="cf-p"></p><div class="row gap end"><button type="button" class="btn" id="cf-no">Cancel</button><button type="button" class="btn danger" id="cf-yes">Delete</button></div></div></div>
 <div id="toasts" role="status" aria-live="polite"></div>
-<script src="app.js?v=2026.12.18-1"></script>
+<script src="app.js?v=2026.12.19-1"></script>
 </body></html>

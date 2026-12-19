@@ -46,12 +46,13 @@ import linkedin
 import notify
 import outreach
 import places
+import instagram
 import settings_store
 import sheets
 import throttle
 
 app = Flask(__name__, static_folder="static", static_url_path="")
-APP_VERSION = "2026.12.18-maps"
+APP_VERSION = "2026.12.19-instagram"
 app.config["SECRET_KEY"] = os.getenv("SECRET_KEY") or os.urandom(32)
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
@@ -80,7 +81,7 @@ CREATE TABLE IF NOT EXISTS schedules (
 """
 
 KEY_ENVS = ["LEADOCEAN_API_KEY", "REOON_API_KEY", "APOLLO_API_KEY", "PROSPEO_API_KEY", "HUNTER_API_KEY",
-            "GOOGLE_PLACES_API_KEY"]
+            "GOOGLE_PLACES_API_KEY", "IG_USER_ID", "IG_GRAPH_TOKEN"]
 PUBLIC_PATHS = {"/login", "/api/login", "/healthz", "/style.css"} | auth.PUBLIC_PATHS
 PIPELINE_VALUES = {"", "contacted", "replied", "interested", "closed"}
 LOGIN_MAX_FAILS = 5
@@ -1568,6 +1569,105 @@ def stats():
         temps[r["temp"]] += 1
     return jsonify({"status_counts": status_counts, "pipeline_counts": pipeline_counts,
                     "temp_counts": temps, "daily": daily})
+
+
+# ------------------------------------------------------------------ Instagram accounts (Business Discovery)
+def _ig_saved(conn, handles):
+    if not handles:
+        return set()
+    marks = ",".join("?" * len(handles))
+    return {r[0] for r in conn.execute(
+        f"SELECT c.handle FROM lead_channels c JOIN leads l ON l.first_name=c.first_name AND "
+        f"l.last_name=c.last_name AND l.domain=c.domain WHERE c.channel='instagram' AND c.handle IN ({marks})", handles)}
+
+
+@app.get("/api/ig/status")
+def ig_status():
+    return jsonify({"configured": instagram.configured()})
+
+
+@app.post("/api/ig/lookup")
+def ig_lookup():
+    """Body: {"text": "handles or profile links, any separator"}. Up to 30 handles a call.
+    Returns {"profiles": [...], "invalid": [...]} with followers, posts, bio, last post when Instagram has them."""
+    body = request.get_json(silent=True) or {}
+    handles, bad = instagram.parse_handles(_clip(body.get("text"), 20000))
+    if not handles:
+        return jsonify({"error": "Paste at least one Instagram handle or profile link."}), 400
+    if len(handles) > 30:
+        return jsonify({"error": f"That's {len(handles)} accounts. Look up 30 or fewer at a time."}), 400
+    out = []
+    for h in handles:
+        try:
+            out.append(instagram.lookup(h))
+        except instagram.IGError as e:
+            if not out:
+                return jsonify({"error": str(e)}), 502
+            out += [instagram.basic(x, str(e)) for x in handles[len(out):]]
+            break
+    conn = db()
+    try:
+        saved = _ig_saved(conn, [p["handle"] for p in out])
+    finally:
+        conn.close()
+    for p in out:
+        p["saved"] = p["handle"] in saved
+    return jsonify({"profiles": out, "invalid": bad, "configured": instagram.configured()})
+
+
+def _ig_note(p):
+    bits = [f"[{datetime.now():%Y-%m-%d %H:%M}] Instagram @{p['handle']}"]
+    num = lambda v: v if isinstance(v, int) and v >= 0 else None
+    if num(p.get("followers")) is not None:
+        bits.append(f"followers: {p['followers']}")
+    if num(p.get("posts")) is not None:
+        bits.append(f"posts: {p['posts']}")
+    if num(p.get("last_post_days")) is not None:
+        bits.append(f"last post: {p['last_post_days']} days ago")
+    if num(p.get("avg_likes")) is not None:
+        bits.append(f"avg likes: {p['avg_likes']}")
+    for label in ("website", "bio"):
+        v = " ".join(_clip(p.get(label), 300).split())
+        if v:
+            bits.append(f"{label}: {v}")
+    return " | ".join(bits)
+
+
+@app.post("/api/ig/save")
+def ig_save():
+    """Save looked-up accounts as leads: {"profiles": [...from /api/ig/lookup], "tag": "home-baker"}.
+    Lead key matches what the Instagram DM inbound uses (domain instagram:<handle>), so a later DM from
+    the same account lands on the same lead. Accounts already saved are skipped."""
+    body = request.get_json(silent=True) or {}
+    items = body.get("profiles") or []
+    if not isinstance(items, list) or not items:
+        return jsonify({"error": "Pick at least one account."}), 400
+    tag = re.sub(r"[^a-z0-9 -]", "", _clip(body.get("tag"), 40).lower()).strip().replace(" ", "-")
+    now = datetime.now().isoformat(timespec="seconds")
+    created, skipped = 0, 0
+    conn = db()
+    try:
+        for p in items[:100]:
+            if not isinstance(p, dict):
+                continue
+            handles, _ = instagram.parse_handles(p.get("handle"))
+            if not handles:
+                continue
+            h = handles[0]
+            if _ig_saved(conn, [h]):
+                skipped += 1
+                continue
+            name = " ".join(_clip(p.get("name"), 120).split()) or h
+            key = (name, "", f"instagram:{h}")
+            conn.execute("INSERT OR REPLACE INTO leads VALUES (?,?,?,?,?,?,?)", (*key, None, "social", "instagram", now))
+            conn.execute("INSERT OR REPLACE INTO lead_channels VALUES (?,?,?,?,?,?,?)",
+                         ("instagram", h, *key, profile_url("instagram", h), now))
+            save_meta(conn, key, "", ",".join(t for t in ("instagram", tag) if t), _ig_note({**p, "handle": h}), None)
+            created += 1
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({"ok": True, "created": created, "skipped": skipped})
 
 
 # ------------------------------------------------------------------ Google Maps (Places API)

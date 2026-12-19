@@ -14,7 +14,7 @@ const debounce = (fn, ms) => { let t; const d = (...a) => { clearTimeout(t); t =
 const icon = (name, cls = "") => `<svg class="i ${cls}" viewBox="0 0 24 24"><use href="#i-${name}"/></svg>`;
 
 const PROVIDERS = ["leadocean", "apollo", "prospeo", "hunter"];
-const KEY_ENVS = ["LEADOCEAN_API_KEY", "REOON_API_KEY", "HUNTER_API_KEY", "PROSPEO_API_KEY", "APOLLO_API_KEY", "GOOGLE_PLACES_API_KEY"];
+const KEY_ENVS = ["LEADOCEAN_API_KEY", "REOON_API_KEY", "HUNTER_API_KEY", "PROSPEO_API_KEY", "APOLLO_API_KEY", "GOOGLE_PLACES_API_KEY", "IG_USER_ID", "IG_GRAPH_TOKEN"];
 const PNAME = { leadocean: "LeadOcean", apollo: "Apollo", prospeo: "Prospeo", hunter: "Hunter", pattern: "Pattern guess", cache: "Saved", instagram: "Instagram", whatsapp: "WhatsApp", linkedin: "LinkedIn", "website-chat": "Website chat", gmaps: "Google Maps" };
 const pname = (p) => PNAME[p] || cap(p || "");
 const STATUS = { valid: "Verified", risky: "Unsure", not_found: "Not found", invalid: "Invalid", phone: "Phone only", social: "No email yet" };
@@ -177,7 +177,7 @@ matchMedia("(prefers-color-scheme: light)").addEventListener("change", (e) => {
 // =====================================================================
 // router (hash pages) + nav pill
 // =====================================================================
-const PAGES = ["find", "leads", "maps", "bulk", "dash", "auto", "settings", "save"];
+const PAGES = ["find", "leads", "maps", "insta", "bulk", "dash", "auto", "settings", "save"];
 let page = null;
 function moveNav() {
   const nav = $("nav"), on = nav.querySelector("a.on"), k = nav.querySelector(".nav-k");
@@ -195,10 +195,10 @@ function route() {
   $$("#nav a").forEach((a) => { const on = a.dataset.page === next; a.classList.toggle("on", on); if (on) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); });
   moveNav();
   if (changed) window.scrollTo({ top: 0, behavior: "instant" in window ? "instant" : "auto" });
-  document.title = { find: "Find email", leads: "My leads", maps: "Google Maps", bulk: "Bulk upload", dash: "Dashboard", auto: "Automation", settings: "Settings", save: "Save LinkedIn lead" }[next] + " · LeadFinder";
+  document.title = { find: "Find email", leads: "My leads", maps: "Google Maps", insta: "Instagram", bulk: "Bulk upload", dash: "Dashboard", auto: "Automation", settings: "Settings", save: "Save LinkedIn lead" }[next] + " · LeadFinder";
   if (next !== "leads") clearSelection();
   requestAnimationFrame(() => $$(`.page.on .seg`).forEach(moveKnob));
-  ({ save: loadSave, find: loadRecent, leads: () => loadLeads(), maps: loadMaps, bulk: loadJobsList, dash: loadDashboard, auto: loadAutomation, settings: () => loadSettings().catch((e) => setMsg($("settings-msg"), e.message, "err")) })[next]();
+  ({ save: loadSave, find: loadRecent, leads: () => loadLeads(), maps: loadMaps, insta: loadInsta, bulk: loadJobsList, dash: loadDashboard, auto: loadAutomation, settings: () => loadSettings().catch((e) => setMsg($("settings-msg"), e.message, "err")) })[next]();
 }
 const go = (name) => { if (location.hash === "#/" + name) route(); else location.hash = "#/" + name; };
 window.addEventListener("hashchange", route);
@@ -319,6 +319,99 @@ $("maps-save").addEventListener("click", async () => {
 });
 
 // =====================================================================
+// Instagram: look up accounts (Business Discovery) and save them as leads
+// =====================================================================
+const IG = { rows: [], sel: new Set(), busy: false };
+const fmtN = (n) => (n == null ? "–" : n >= 10000 ? (n / 1000).toFixed(n >= 100000 ? 0 : 1) + "k" : n.toLocaleString("en-IN"));
+async function loadInsta() {
+  try {
+    const s = await api("/api/ig/status");
+    $("ig-hint").textContent = s.configured ? "Followers, posts and last post come from Instagram for Business and Creator accounts."
+      : "Instagram API isn't connected yet: accounts will be saved without followers and posts. Add it in Settings.";
+  } catch (e) { /* hint only */ }
+  if (!IG.rows.length) setTimeout(() => $("ig-text").focus(), 50);
+}
+function igVisible() {
+  const minF = +$("ig-minf").value, hide = $("ig-hide").checked;
+  return IG.rows.filter((p) => (!hide || !p.saved) && (!minF || (p.followers || 0) >= minF));
+}
+function igRow(p, i) {
+  const sel = IG.sel.has(p.handle);
+  const pic = p.picture ? `<img class="av" src="${esc(p.picture)}" alt="" referrerpolicy="no-referrer" loading="lazy">`
+    : `<span class="av">${esc((p.name || p.handle)[0].toUpperCase())}</span>`;
+  const last = p.last_post_days == null ? "" : p.last_post_days === 0 ? "posted today" : `last post ${p.last_post_days}d ago`;
+  const stats = p.found ? [`<b class="fw">${fmtN(p.followers)}</b> followers`, `${fmtN(p.posts)} posts`, last,
+    p.avg_likes != null ? `~${fmtN(p.avg_likes)} likes` : ""].filter(Boolean).join(" · ") : `<span class="warn">${esc(p.note || "")}</span>`;
+  return `<div class="item mp ig${p.saved ? " dim" : ""}" data-h="${esc(p.handle)}" style="animation-delay:${Math.min(i, 12) * 25}ms">
+   <label class="ck"><input type="checkbox" class="ick"${sel ? " checked" : ""}${p.saved ? " disabled" : ""} aria-label="Select ${esc(p.handle)}"><i></i></label>
+   ${pic}
+   <div class="grow"><b>${esc(p.name || p.handle)}${p.saved ? '<span class="sv">Saved</span>' : ""}</b>
+    <small>@${esc(p.handle)} · ${stats}</small>${p.bio ? `<small class="bio">${esc(p.bio)}</small>` : ""}
+    <div class="lk"><a href="${esc(p.url)}" target="_blank" rel="noopener">${icon("ig")}Open</a>${p.website ? `<a href="${esc(p.website)}" target="_blank" rel="noopener">${icon("globe")}Website</a>` : ""}</div>
+   </div></div>`;
+}
+function renderInsta() {
+  const rows = igVisible();
+  $("ig-card").hidden = !IG.rows.length;
+  $("ig-list").innerHTML = rows.length ? rows.map(igRow).join("") : `<div class="empty">${IG.rows.length ? "Nothing matches these filters." : ""}</div>`;
+  paintIgSel();
+}
+function paintIgSel() {
+  const pick = igVisible().filter((p) => !p.saved), n = IG.sel.size;
+  $("ig-save").disabled = !n;
+  $("ig-save").querySelector("span").textContent = `Save ${n} to My leads`;
+  $("ig-all").checked = pick.length > 0 && pick.every((p) => IG.sel.has(p.handle));
+}
+async function igLookup() {
+  if (IG.busy) return;
+  const text = $("ig-text").value.trim();
+  if (!text) { setMsg($("ig-msg"), "Paste a handle or a profile link first.", "err"); return; }
+  IG.busy = true; setMsg($("ig-msg"), ""); $("ig-btn").classList.add("busy");
+  try {
+    const r = await postJson("/api/ig/lookup", { text }, { quiet: true });
+    IG.rows = [...r.profiles, ...IG.rows.filter((p) => !r.profiles.some((q) => q.handle === p.handle))];
+    r.profiles.forEach((p) => { if (!p.saved) IG.sel.add(p.handle); });
+    $("ig-text").value = "";
+    if (r.invalid.length) setMsg($("ig-msg"), `Skipped (not a handle): ${r.invalid.slice(0, 5).join(", ")}`, "err");
+    renderInsta();
+  } catch (e) { setMsg($("ig-msg"), e.message, "err"); }
+  finally { IG.busy = false; $("ig-btn").classList.remove("busy"); }
+}
+$("ig-form").addEventListener("submit", (e) => { e.preventDefault(); igLookup(); });
+$("ig-text").addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); igLookup(); } });
+$("ig-paste").addEventListener("click", async () => {
+  try {
+    const t = (await navigator.clipboard.readText()).trim();
+    if (!t) { setMsg($("ig-msg"), "Clipboard is empty. Copy a profile link in Instagram first.", "err"); return; }
+    $("ig-text").value = ($("ig-text").value.trim() + "\n" + t).trim();
+    igLookup();
+  } catch (e) { setMsg($("ig-msg"), "This browser didn't allow reading the clipboard. Long-press the box and paste instead.", "err"); $("ig-text").focus(); }
+});
+["ig-hide", "ig-minf"].forEach((id) => $(id).addEventListener("change", () => {
+  const vis = new Set(igVisible().map((p) => p.handle)); IG.sel.forEach((h) => { if (!vis.has(h)) IG.sel.delete(h); }); renderInsta();
+}));
+$("ig-list").addEventListener("change", (e) => {
+  const cb = e.target.closest(".ick"); if (!cb) return;
+  const h = cb.closest(".ig").dataset.h;
+  if (cb.checked) IG.sel.add(h); else IG.sel.delete(h);
+  paintIgSel();
+});
+$("ig-all").addEventListener("change", () => {
+  const pick = igVisible().filter((p) => !p.saved);
+  if ($("ig-all").checked) pick.forEach((p) => IG.sel.add(p.handle)); else IG.sel.clear();
+  renderInsta();
+});
+$("ig-save").addEventListener("click", async () => {
+  const picked = IG.rows.filter((p) => IG.sel.has(p.handle));
+  if (!picked.length) return;
+  try {
+    const r = await postJson("/api/ig/save", { profiles: picked, tag: $("ig-tag").value.trim() });
+    picked.forEach((p) => { p.saved = true; }); IG.sel.clear(); renderInsta(); refreshCount();
+    toast(`${r.created} saved to My leads${r.skipped ? `, ${r.skipped} were already there` : ""}`);
+  } catch (e) { setMsg($("ig-msg"), e.message, "err"); }
+});
+
+// =====================================================================
 // settings
 // =====================================================================
 let settings = null;
@@ -335,6 +428,9 @@ async function loadSettings() {
   const pl = !!s.keys.GOOGLE_PLACES_API_KEY;
   $("cs-places").className = "kst" + (pl ? " on" : ""); $("cs-places").textContent = pl ? "Connected" : "Not set";
   $("lim-places").value = s.places_limit;
+  [["cs-igid", "IG_USER_ID"], ["cs-igtok", "IG_GRAPH_TOKEN"]].forEach(([id, k]) => {
+    const on = !!s.keys[k]; $(id).className = "kst" + (on ? " on" : ""); $(id).textContent = on ? "Connected" : "Not set";
+  });
   $("src-active").textContent = `${active} source${active === 1 ? "" : "s"} on`;
   PROVIDERS.forEach((p) => { if ($("lim-" + p)) $("lim-" + p).value = s.limits[p]; });
   $("flag-pattern").checked = s.flags.pattern_guess;

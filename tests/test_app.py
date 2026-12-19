@@ -4,6 +4,7 @@ Run:  python -m unittest discover tests -v
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -1039,6 +1040,98 @@ class PlacesTest(BaseTest):
         r = self.client.post("/api/settings", json={"keys": {"GOOGLE_PLACES_API_KEY": "k"}, "places_limit": 500})
         self.assertTrue(r.json["keys"]["GOOGLE_PLACES_API_KEY"])
         self.assertEqual(r.json["places_limit"], 500)
+
+
+class InstagramTest(BaseTest):
+    BD = {"business_discovery": {
+        "username": "mansibakestudio", "name": "Chef Mansi", "biography": "Homemade | Eggless | Jalandhar",
+        "website": "https://linktr.ee/mansi", "followers_count": 4598, "follows_count": 3, "media_count": 80,
+        "profile_picture_url": "https://cdn.example/p.jpg",
+        "media": {"data": [{"timestamp": "2026-12-17T10:00:00+0000", "like_count": 120, "comments_count": 4},
+                            {"timestamp": "2026-11-01T10:00:00+0000", "like_count": 80, "comments_count": 1}]}}}
+
+    def setUp(self):
+        super().setUp()
+        for k in ("IG_USER_ID", "IG_GRAPH_TOKEN"):
+            os.environ.pop(k, None)
+
+    def fake_get(self, status=200, body=None):
+        resp = mock.Mock(status_code=status)
+        resp.json.return_value = self.BD if body is None else body
+        return mock.patch("instagram.requests.get", return_value=resp)
+
+    def test_parse_handles(self):
+        import instagram
+        good, bad = instagram.parse_handles(
+            "@MansiBakeStudio\nhttps://www.instagram.com/cake.by_riya/?igsh=abc123, mansibakestudio "
+            "https://instagram.com/p/XYZ/ handle!")
+        self.assertEqual(good, ["mansibakestudio", "cake.by_riya"])
+        self.assertIn("handle!", bad)
+        self.assertIn("https://instagram.com/p/XYZ/", bad)
+
+    def test_without_api_still_saves(self):
+        r = self.client.post("/api/ig/lookup", json={"text": "@mansibakestudio"})
+        self.assertEqual(r.status_code, 200)
+        p = r.json["profiles"][0]
+        self.assertFalse(p["found"])
+        self.assertFalse(r.json["configured"])
+        s = self.client.post("/api/ig/save", json={"profiles": [p], "tag": "home baker"})
+        self.assertEqual(s.json["created"], 1)
+        row = self.client.get("/api/history?channel=instagram").json[0]
+        self.assertEqual((row["first_name"], row["domain"], row["tags"]), ("mansibakestudio", "instagram:mansibakestudio", "instagram,home-baker"))
+
+    def test_lookup_save_dedupe_and_inbound_match(self):
+        os.environ.update(IG_USER_ID="1784", IG_GRAPH_TOKEN="tok")
+        with self.fake_get() as get:
+            r = self.client.post("/api/ig/lookup", json={"text": "https://www.instagram.com/mansibakestudio/"})
+        self.assertIn("business_discovery.username(mansibakestudio)", get.call_args.kwargs["params"]["fields"])
+        p = r.json["profiles"][0]
+        self.assertEqual((p["found"], p["followers"], p["posts"], p["avg_likes"], p["posts_30d"]), (True, 4598, 80, 100, 1))
+        self.assertIsNotNone(p["last_post_days"])
+        self.assertEqual(self.client.post("/api/ig/save", json={"profiles": [p], "tag": "home-baker"}).json["created"], 1)
+        again = self.client.post("/api/ig/save", json={"profiles": [p]}).json
+        self.assertEqual((again["created"], again["skipped"]), (0, 1))
+        rows = self.client.get("/api/history?channel=instagram").json
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["first_name"], "Chef Mansi")
+        self.assertIn("followers: 4598", rows[0]["notes"])
+        with self.fake_get():
+            self.assertTrue(self.client.post("/api/ig/lookup", json={"text": "mansibakestudio"}).json["profiles"][0]["saved"])
+        # A DM later from the same account (insta app -> inbound) must land on the same lead.
+        inb = self.client.post("/api/leads/inbound", json={"channel": "instagram", "instagram": "mansibakestudio",
+                                                           "name": "Mansi", "message": "price?"})
+        self.assertEqual(inb.status_code, 200, inb.json)
+        rows = self.client.get("/api/history?channel=instagram").json
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["domain"], "instagram:mansibakestudio")
+
+    def test_personal_account_and_bad_token(self):
+        os.environ.update(IG_USER_ID="1784", IG_GRAPH_TOKEN="tok")
+        with self.fake_get(400, {"error": {"code": 110, "error_subcode": 2207013, "message": "Cannot find User"}}):
+            p = self.client.post("/api/ig/lookup", json={"text": "someperson"}).json["profiles"][0]
+        self.assertFalse(p["found"])
+        self.assertIn("Personal account", p["note"])
+        with self.fake_get(400, {"error": {"code": 190, "message": "Session has expired"}}):
+            r = self.client.post("/api/ig/lookup", json={"text": "a b"})
+        self.assertEqual(r.status_code, 502)
+        self.assertIn("expired", r.json["error"])
+
+    def test_limits(self):
+        self.assertEqual(self.client.post("/api/ig/lookup", json={"text": ""}).status_code, 400)
+        many = " ".join(f"baker{i}" for i in range(31))
+        self.assertEqual(self.client.post("/api/ig/lookup", json={"text": many}).status_code, 400)
+
+
+class DockerfileTest(unittest.TestCase):
+    def test_every_local_module_is_copied(self):
+        """A local module missing from the Dockerfile's COPY line crashes the container on start."""
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        copy = next(l for l in open(os.path.join(root, "Dockerfile")) if l.startswith("COPY app.py"))
+        local = {f for f in os.listdir(root) if f.endswith(".py")}
+        src = open(os.path.join(root, "app.py")).read()
+        needed = {f for f in local if re.search(rf"^(import|from) {f[:-3]}\b", src, re.M)} | {"app.py"}
+        missing = sorted(f for f in needed if f not in copy.split())
+        self.assertEqual(missing, [], f"add to the Dockerfile COPY line: {missing}")
 
 
 if __name__ == "__main__":

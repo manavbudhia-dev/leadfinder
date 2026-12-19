@@ -456,3 +456,11 @@ input.inl{height:36px;margin-top:6px}
 @media (max-width:860px){.mf{grid-template-columns:1fr}.mbar .btn{width:100%}
  .nav a[data-page=settings]{display:none} /* in the account menu; keeps 7 tabs on a phone */
  .nav a{min-width:0}.nav a span{overflow:hidden;text-overflow:ellipsis;max-width:100%}}
+
+/* ---------- Instagram page ---------- */
+.igrow{margin-top:12px;grid-template-columns:1fr auto auto}
+.ig .av{width:44px;height:44px;border-radius:50%;object-fit:cover;flex:none;background:var(--hover);display:grid;place-items:center;font-weight:700;color:var(--mu)}
+.ig .bio{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.ig .fw{font-weight:700;color:var(--tx)}
+.ig .warn{color:var(--mu2);font-style:italic}
+@media (max-width:860px){.igrow{grid-template-columns:1fr 1fr}.igrow .fld{grid-column:1/3}}

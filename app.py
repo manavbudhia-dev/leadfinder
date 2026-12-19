@@ -52,7 +52,7 @@ import sheets
 import throttle
 
 app = Flask(__name__, static_folder="static", static_url_path="")
-APP_VERSION = "2026.12.19-instagram"
+APP_VERSION = "2026.12.19-outreach"
 app.config["SECRET_KEY"] = os.getenv("SECRET_KEY") or os.urandom(32)
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
@@ -75,6 +75,10 @@ CREATE TABLE IF NOT EXISTS lead_meta (
     updated_at TEXT, score INTEGER, PRIMARY KEY (first_name, last_name, domain));
 CREATE TABLE IF NOT EXISTS api_tokens (
     id TEXT PRIMARY KEY, name TEXT, token_hash TEXT, created_at TEXT, last_used TEXT);
+CREATE TABLE IF NOT EXISTS outreach_steps (
+    first_name TEXT, last_name TEXT, domain TEXT, followed_at TEXT, dm_at TEXT, followup_at TEXT,
+    replied_at TEXT, stopped_at TEXT, PRIMARY KEY (first_name, last_name, domain));
+CREATE TABLE IF NOT EXISTS app_kv (k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS schedules (
     id TEXT PRIMARY KEY, name TEXT, csv_url TEXT, interval_hours REAL,
     sheet_id TEXT, enabled INTEGER, last_run TEXT, last_job_id TEXT);
@@ -982,6 +986,7 @@ def delete_leads():
                 "DELETE FROM leads WHERE first_name=? AND last_name=? AND domain=?", key).rowcount
             conn.execute("DELETE FROM lead_meta WHERE first_name=? AND last_name=? AND domain=?", key)
             conn.execute("DELETE FROM lead_channels WHERE first_name=? AND last_name=? AND domain=?", key)
+            conn.execute("DELETE FROM outreach_steps WHERE first_name=? AND last_name=? AND domain=?", key)
         conn.commit()
     finally:
         conn.close()
@@ -1108,6 +1113,11 @@ def rekey_lead(conn, old, new):
                          (*new, *old))
     conn.execute("UPDATE lead_channels SET first_name=?, last_name=?, domain=? WHERE first_name=? AND last_name=? AND domain=?",
                  (*new, *old))
+    if conn.execute("SELECT 1 FROM outreach_steps WHERE first_name=? AND last_name=? AND domain=?", new).fetchone():
+        conn.execute("DELETE FROM outreach_steps WHERE first_name=? AND last_name=? AND domain=?", old)
+    else:
+        conn.execute("UPDATE outreach_steps SET first_name=?, last_name=?, domain=? WHERE first_name=? AND last_name=? AND domain=?",
+                     (*new, *old))
 
 
 def lead_snapshot(conn, key):
@@ -1569,6 +1579,178 @@ def stats():
         temps[r["temp"]] += 1
     return jsonify({"status_counts": status_counts, "pipeline_counts": pipeline_counts,
                     "temp_counts": temps, "daily": daily})
+
+
+# ------------------------------------------------------------------ Outreach today (daily Instagram routine)
+# Day 1 warm up (follow, like, comment) -> next day DM -> 3 days later one follow-up -> 4 more days: stop.
+OUTREACH_STEPS = {"followed": "followed_at", "dm": "dm_at", "followup": "followup_at", "replied": "replied_at", "stop": "stopped_at"}
+OUTREACH_DEFAULTS = {
+    "dm1": "Hi [naam]! \U0001F60A Aapka [post] dekha, finish bahut clean hai.\n\nEk chhota sa sawaal tha: rush mein DMs ka reply "
+           "aap khud karti ho, ya koi help karta hai? Hum Zealcoder se hain, home bakers ke liye Instagram auto-reply set "
+           "karte hain, isliye pooch rahe hain.",
+    "followup": "Hi [naam], ek kaam ki cheez bhej rahe hain \U0001F60A\n\nJab orders full ho jaayein, to DMs mein ye reply laga "
+                "sakti ho:\n\"Thank you! \U0001F64F Aaj ki bookings full hain. [date] se orders khule hain, menu ye raha: [link].\"\n\n"
+                "Agar kabhi chahiye ki ye apne aap jaaye, bata dena. Zealcoder",
+}
+FOLLOWUP_AFTER_DAYS, STOP_AFTER_DAYS = 3, 4
+
+
+def _outreach_cap():
+    try:
+        return max(1, min(100, int(os.getenv("OUTREACH_DAILY", "20"))))
+    except ValueError:
+        return 20
+
+
+def _outreach_templates(conn):
+    out = dict(OUTREACH_DEFAULTS)
+    for k, v in conn.execute("SELECT k, v FROM app_kv WHERE k IN ('outreach_dm1','outreach_followup')"):
+        out[k.removeprefix("outreach_")] = v
+    return out
+
+
+def _followers_from_notes(notes):
+    m = re.search(r"followers: (\d+)", notes or "")
+    return int(m.group(1)) if m else None
+
+
+@app.get("/api/outreach/today")
+def outreach_today():
+    """Today's Instagram outreach list. ?tag=home-baker limits it to leads with that tag (default: all).
+    Returns warmup (follow + engage today), dm (followed on an earlier day), followup (DM 3+ days ago, no reply),
+    stop (follow-up 4+ days ago, no reply), replied, and counts for today and the last 7 days."""
+    tag = re.sub(r"[^a-z0-9-]", "", str(request.args.get("tag", "")).lower())[:40]
+    now = datetime.now()
+    today = now.date().isoformat()
+    conn = db()
+    try:
+        rows = conn.execute(
+            "SELECT l.first_name, l.last_name, l.domain, l.found_at, c.handle, c.profile_url, "
+            "COALESCE(m.pipeline,'') pipeline, COALESCE(m.tags,'') tags, COALESCE(m.notes,'') notes, "
+            "o.followed_at, o.dm_at, o.followup_at, o.replied_at, o.stopped_at "
+            "FROM leads l JOIN lead_channels c ON c.channel='instagram' AND c.first_name=l.first_name "
+            "AND c.last_name=l.last_name AND c.domain=l.domain "
+            "LEFT JOIN lead_meta m ON m.first_name=l.first_name AND m.last_name=l.last_name AND m.domain=l.domain "
+            "LEFT JOIN outreach_steps o ON o.first_name=l.first_name AND o.last_name=l.last_name AND o.domain=l.domain "
+            "ORDER BY l.found_at").fetchall()
+        tpl = _outreach_templates(conn)
+    finally:
+        conn.close()
+    seen, out = set(), {"warmup": [], "dm": [], "followup": [], "stop": [], "replied": []}
+    day = lambda ts: (ts or "")[:10]
+    age = lambda ts: (now - datetime.fromisoformat(ts)).days if ts else None
+    week_ago = (now - timedelta(days=7)).isoformat(timespec="seconds")
+    stats = {"followed_today": 0, "dm_today": 0, "followup_today": 0, "replied_today": 0,
+             "dm_7d": 0, "replied_7d": 0, "waiting_tomorrow": 0, "pool": 0}
+    for r in rows:
+        key = (r["first_name"], r["last_name"], r["domain"])
+        if key in seen:  # a lead with two Instagram handles shows once
+            continue
+        seen.add(key)
+        tags = [t.strip() for t in r["tags"].split(",") if t.strip()]
+        if tag and tag not in tags:
+            continue
+        stats["followed_today"] += day(r["followed_at"]) == today
+        stats["dm_today"] += day(r["dm_at"]) == today
+        stats["followup_today"] += day(r["followup_at"]) == today
+        stats["replied_today"] += day(r["replied_at"]) == today
+        stats["dm_7d"] += bool(r["dm_at"] and r["dm_at"] >= week_ago)
+        stats["replied_7d"] += bool(r["replied_at"] and r["replied_at"] >= week_ago)
+        item = {"first_name": key[0], "last_name": key[1], "domain": key[2], "name": " ".join(x for x in key[:2] if x),
+                "handle": r["handle"], "url": r["profile_url"] or f"https://www.instagram.com/{r['handle']}/",
+                "dm_url": f"https://ig.me/m/{r['handle']}", "stage": r["pipeline"],
+                "followers": _followers_from_notes(r["notes"]), "followed_at": r["followed_at"], "dm_at": r["dm_at"],
+                "followup_at": r["followup_at"], "replied_at": r["replied_at"]}
+        if r["stopped_at"] or r["pipeline"] == "closed":
+            continue
+        if r["pipeline"] == "interested":  # demo agreed: lives in My leads from here
+            continue
+        if r["replied_at"] or r["pipeline"] == "replied":
+            out["replied"].append(item)
+            continue
+        if r["followup_at"]:
+            if age(r["followup_at"]) >= STOP_AFTER_DAYS:
+                out["stop"].append(item)
+        elif r["dm_at"]:
+            if age(r["dm_at"]) >= FOLLOWUP_AFTER_DAYS:
+                out["followup"].append(item)
+        elif r["followed_at"]:
+            if day(r["followed_at"]) < today:
+                out["dm"].append(item)
+            else:
+                stats["waiting_tomorrow"] += 1
+        else:
+            stats["pool"] += 1
+            out["warmup"].append(item)
+    cap = _outreach_cap()
+    out["warmup"] = out["warmup"][:max(0, cap - stats["followed_today"])]
+    out["replied"].sort(key=lambda x: x["replied_at"] or "", reverse=True)
+    return jsonify({**out, "stats": stats, "cap": cap, "templates": tpl, "today": today,
+                    "followup_after_days": FOLLOWUP_AFTER_DAYS, "stop_after_days": STOP_AFTER_DAYS})
+
+
+@app.post("/api/outreach/mark")
+def outreach_mark():
+    """Tick a step for one lead: {"lead": {first_name, last_name, domain}, "step": followed|dm|followup|replied|stop|interested,
+    "undo": false}. DM sent -> stage Contacted, replied -> Replied, interested -> Interested, stop -> Closed (no reply)."""
+    body = request.get_json(silent=True) or {}
+    key = lead_key(body.get("lead") or {})
+    step = str(body.get("step", ""))
+    if not key or step not in (*OUTREACH_STEPS, "interested"):
+        return jsonify({"error": "Unknown lead or step."}), 400
+    undo = bool(body.get("undo"))
+    now = datetime.now().isoformat(timespec="seconds")
+    conn = db()
+    try:
+        if not conn.execute("SELECT 1 FROM leads WHERE first_name=? AND last_name=? AND domain=?", key).fetchone():
+            return jsonify({"error": "That lead isn't in My leads any more."}), 404
+        conn.execute("INSERT OR IGNORE INTO outreach_steps (first_name, last_name, domain) VALUES (?,?,?)", key)
+        if step in OUTREACH_STEPS:
+            col = OUTREACH_STEPS[step]
+            conn.execute(f"UPDATE outreach_steps SET {col}=? WHERE first_name=? AND last_name=? AND domain=?",
+                         (None if undo else now, *key))
+        m = conn.execute("SELECT * FROM lead_meta WHERE first_name=? AND last_name=? AND domain=?", key).fetchone()
+        stage, tags, notes, score = (m["pipeline"] or "", m["tags"] or "", m["notes"] or "", m["score"]) if m else ("", "", "", None)
+        new_stage = stage
+        if not undo:
+            if step == "dm" and stage == "":
+                new_stage = "contacted"
+            elif step == "replied" and stage in ("", "contacted"):
+                new_stage = "replied"
+            elif step == "interested":
+                new_stage = "interested"
+            elif step == "stop":
+                new_stage = "closed"
+                notes = (notes + ("\n" if notes else "") + f"[{datetime.now():%Y-%m-%d %H:%M}] Outreach stopped: no reply")[-5000:]
+        elif step == "dm" and stage == "contacted":
+            new_stage = ""
+        elif step == "stop" and stage == "closed":
+            new_stage = ""
+        if new_stage != stage or step == "stop":
+            save_meta(conn, key, new_stage, tags, notes, score)
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({"ok": True, "stage": new_stage})
+
+
+@app.post("/api/outreach/templates")
+def outreach_templates():
+    """Save the DM texts shown on the Outreach page: {"dm1": "...", "followup": "..."}. [naam] becomes the lead's name."""
+    body = request.get_json(silent=True) or {}
+    conn = db()
+    try:
+        for k in ("dm1", "followup"):
+            if k in body:
+                v = str(body.get(k) or "").strip()[:2000]
+                if v:
+                    conn.execute("INSERT INTO app_kv VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (f"outreach_{k}", v))
+                else:
+                    conn.execute("DELETE FROM app_kv WHERE k=?", (f"outreach_{k}",))
+        conn.commit()
+        return jsonify({"ok": True, "templates": _outreach_templates(conn)})
+    finally:
+        conn.close()
 
 
 # ------------------------------------------------------------------ Instagram accounts (Business Discovery)

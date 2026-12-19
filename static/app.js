@@ -177,7 +177,7 @@ matchMedia("(prefers-color-scheme: light)").addEventListener("change", (e) => {
 // =====================================================================
 // router (hash pages) + nav pill
 // =====================================================================
-const PAGES = ["find", "leads", "maps", "insta", "bulk", "dash", "auto", "settings", "save"];
+const PAGES = ["find", "leads", "today", "maps", "insta", "bulk", "dash", "auto", "settings", "save"];
 let page = null;
 function moveNav() {
   const nav = $("nav"), on = nav.querySelector("a.on"), k = nav.querySelector(".nav-k");
@@ -195,10 +195,10 @@ function route() {
   $$("#nav a").forEach((a) => { const on = a.dataset.page === next; a.classList.toggle("on", on); if (on) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); });
   moveNav();
   if (changed) window.scrollTo({ top: 0, behavior: "instant" in window ? "instant" : "auto" });
-  document.title = { find: "Find email", leads: "My leads", maps: "Google Maps", insta: "Instagram", bulk: "Bulk upload", dash: "Dashboard", auto: "Automation", settings: "Settings", save: "Save LinkedIn lead" }[next] + " · LeadFinder";
+  document.title = { find: "Find email", leads: "My leads", today: "Outreach today", maps: "Google Maps", insta: "Instagram", bulk: "Bulk upload", dash: "Dashboard", auto: "Automation", settings: "Settings", save: "Save LinkedIn lead" }[next] + " · LeadFinder";
   if (next !== "leads") clearSelection();
   requestAnimationFrame(() => $$(`.page.on .seg`).forEach(moveKnob));
-  ({ save: loadSave, find: loadRecent, leads: () => loadLeads(), maps: loadMaps, insta: loadInsta, bulk: loadJobsList, dash: loadDashboard, auto: loadAutomation, settings: () => loadSettings().catch((e) => setMsg($("settings-msg"), e.message, "err")) })[next]();
+  ({ save: loadSave, find: loadRecent, leads: () => loadLeads(), today: loadToday, maps: loadMaps, insta: loadInsta, bulk: loadJobsList, dash: loadDashboard, auto: loadAutomation, settings: () => loadSettings().catch((e) => setMsg($("settings-msg"), e.message, "err")) })[next]();
 }
 const go = (name) => { if (location.hash === "#/" + name) route(); else location.hash = "#/" + name; };
 window.addEventListener("hashchange", route);
@@ -316,6 +316,90 @@ $("maps-save").addEventListener("click", async () => {
     picked.forEach((p) => { p.saved = true; }); M.sel.clear(); renderMaps(); refreshCount();
     toast(`${r.created} saved to My leads${r.skipped ? `, ${r.skipped} were already there` : ""}`);
   } catch (e) { setMsg($("maps-msg"), e.message, "err"); }
+});
+
+// =====================================================================
+// Outreach today: follow -> DM next day -> follow-up after 3 days -> stop
+// =====================================================================
+const OT = { data: null, busy: false };
+const otKey = (x) => ({ first_name: x.first_name, last_name: x.last_name, domain: x.domain });
+const otFill = (tpl, x) => tpl.replaceAll("[naam]", (x.name || x.handle).split(" ")[0]);
+const ago = (ts) => { if (!ts) return ""; const d = Math.floor((Date.now() - new Date(ts)) / 864e5); return d <= 0 ? "aaj" : d === 1 ? "kal" : `${d} din pehle`; };
+async function loadToday() {
+  if (OT.busy) return;
+  OT.busy = true; setMsg($("ot-msg"), "");
+  try {
+    const tag = $("ot-tag").value.trim();
+    OT.data = await api("/api/outreach/today" + (tag ? "?tag=" + encodeURIComponent(tag) : ""));
+    if (document.activeElement !== $("ot-t1") && document.activeElement !== $("ot-t2")) {
+      $("ot-t1").value = OT.data.templates.dm1; $("ot-t2").value = OT.data.templates.followup;
+    }
+    renderToday();
+  } catch (e) { setMsg($("ot-msg"), e.message, "err"); }
+  finally { OT.busy = false; }
+}
+function otRow(x, kind) {
+  const meta = [`@${esc(x.handle)}`, x.followers != null ? `${fmtN(x.followers)} followers` : "",
+    kind === "dm" ? `follow kiya ${ago(x.followed_at)}` : kind === "followup" ? `DM ${ago(x.dm_at)}` : kind === "stop" ? `follow-up ${ago(x.followup_at)}` : kind === "replied" ? `reply ${ago(x.replied_at)}` : ""].filter(Boolean).join(" · ");
+  const b = (step, label, cls = "") => `<button type="button" class="btn sm ${cls}" data-step="${step}">${label}</button>`;
+  const open = `<a class="btn sm" href="${esc(x.url)}" target="_blank" rel="noopener">${icon("ig")}Profile</a>`;
+  const dmLink = `<a class="btn sm" href="${esc(x.dm_url)}" target="_blank" rel="noopener">${icon("send")}Open DM</a>`;
+  const acts = {
+    warmup: open + b("followed", "Follow + like + comment ho gaya ✓", "p"),
+    dm: `<button type="button" class="btn sm" data-copy="dm1">${icon("copy")}Copy DM</button>` + dmLink + b("dm", "DM bheja ✓", "p") + b("replied", "Reply aaya"),
+    followup: `<button type="button" class="btn sm" data-copy="followup">${icon("copy")}Copy follow-up</button>` + dmLink + b("followup", "Follow-up bheja ✓", "p") + b("replied", "Reply aaya"),
+    replied: dmLink + b("interested", "Demo ke liye haan ✓", "p") + b("stop", "Mana kar diya"),
+    stop: dmLink + b("replied", "Reply aaya") + b("stop", "Band karo", "p"),
+  }[kind];
+  return `<div class="ot-row" data-k="${esc(JSON.stringify(otKey(x)))}" data-kind="${kind}"><span class="av">${esc((x.name || x.handle)[0].toUpperCase())}</span>
+   <div class="grow"><b>${esc(x.name || x.handle)}</b><small>${meta}</small></div><div class="ot-acts">${acts}</div></div>`;
+}
+function otSection(id, kind, title, hint, items, empty) {
+  $(id).innerHTML = `<div class="ot-h"><span class="n">${items.length}</span><h3>${title}</h3><p>${hint}</p></div>` +
+    (items.length ? items.map((x) => otRow(x, kind)).join("") : `<div class="ot-empty">${empty}</div>`);
+}
+function renderToday() {
+  const d = OT.data, s = d.stats;
+  $("ot-stats").innerHTML = [
+    ["Aaj follow kiye", `${s.followed_today}<span class="mu sm"> / ${d.cap}</span>`, s.waiting_tomorrow ? `${s.waiting_tomorrow} ko kal DM` : "&nbsp;"],
+    ["Aaj DM bheje", s.dm_today, `${s.followup_today} follow-up`],
+    ["Replies (7 din)", s.replied_7d, s.dm_7d ? `${Math.round((s.replied_7d / s.dm_7d) * 100)}% of ${s.dm_7d} DMs` : "&nbsp;"],
+    ["List mein baaki", s.pool, "abhi follow nahi kiye"],
+  ].map(([k, v, sub]) => `<div class="stat"><small>${k}</small><b>${v}</b><span class="mu">${sub}</span></div>`).join("");
+  otSection("ot-dm", "dm", "1. DM bhejo", "Kal follow kiye the. Copy DM dabao, [post] bharo, bhejo.", d.dm, "Aaj DM ke liye koi nahi. Jinhe aaj follow karoge, unhe kal DM karna hai.");
+  otSection("ot-followup", "followup", "2. Follow-up bhejo", `DM ko ${d.followup_after_days}+ din ho gaye, reply nahi aaya`, d.followup, "Abhi koi follow-up baaki nahi.");
+  otSection("ot-warmup", "warmup", "3. Follow + like + comment", "Aaj sirf pehchaan banao, DM nahi", d.warmup,
+    s.followed_today >= d.cap ? `Aaj ka ${d.cap} ka target poora 🎉` : "List khaali hai. Instagram page se aur home bakers save karo.");
+  otSection("ot-replied", "replied", "Reply aaya: demo bhejo", "Demo video bhejo, 7 din free offer karo", d.replied, "Abhi koi reply nahi. Lage raho 💪");
+  otSection("ot-stop", "stop", "Band karo", `Follow-up ko ${d.stop_after_days}+ din, koi reply nahi`, d.stop, "");
+  if (!d.stop.length) $("ot-stop").innerHTML = "";
+}
+["ot-dm", "ot-warmup", "ot-followup", "ot-replied", "ot-stop"].forEach((id) => $(id).addEventListener("click", async (e) => {
+  const row = e.target.closest(".ot-row"); if (!row) return;
+  const lead = JSON.parse(row.dataset.k);
+  const all = [...OT.data.warmup, ...OT.data.dm, ...OT.data.followup, ...OT.data.replied, ...OT.data.stop];
+  const x = all.find((y) => y.first_name === lead.first_name && y.last_name === lead.last_name && y.domain === lead.domain);
+  const cp = e.target.closest("[data-copy]");
+  if (cp) { copyText(cp, otFill(OT.data.templates[cp.dataset.copy], x)); toast("Copied. [post] wali jagah khud bharo"); return; }
+  const btn = e.target.closest("[data-step]"); if (!btn) return;
+  btn.disabled = true;
+  try {
+    await postJson("/api/outreach/mark", { lead, step: btn.dataset.step }, { quiet: true });
+    row.classList.add("done");
+    const step = btn.dataset.step;
+    toast({ followed: "Ho gaya. Kal DM list mein aayega", dm: "DM marked. 3 din baad follow-up yaad dilayenge", followup: "Follow-up marked",
+      replied: "Badhiya! Ab demo bhejo", interested: "Lead Interested mein chali gayi", stop: "Is lead ko band kar diya" }[step], "ok", {
+      action: "Undo", onAction: async () => { await postJson("/api/outreach/mark", { lead, step, undo: true }, { quiet: true }); loadToday(); } });
+    setTimeout(loadToday, 500);
+  } catch (err) { btn.disabled = false; setMsg($("ot-msg"), err.message, "err"); }
+}));
+$("ot-reload").addEventListener("click", loadToday);
+$("ot-tag").addEventListener("change", loadToday);
+$("ot-tsave").addEventListener("click", async () => {
+  try {
+    const r = await postJson("/api/outreach/templates", { dm1: $("ot-t1").value, followup: $("ot-t2").value });
+    OT.data && (OT.data.templates = r.templates); toast("Messages saved");
+  } catch (e) { setMsg($("ot-msg"), e.message, "err"); }
 });
 
 // =====================================================================

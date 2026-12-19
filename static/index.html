@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#0b0d17">
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap">
-<link rel="stylesheet" href="style.css?v=2026.12.19-1"></head>
+<link rel="stylesheet" href="style.css?v=2026.12.19-2"></head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
 <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
@@ -54,6 +54,7 @@
   <span class="nav-k" aria-hidden="true"></span>
   <a href="#/find" data-page="find"><svg class="i" viewBox="0 0 24 24"><use href="#i-search"/></svg><span>Find email</span></a>
   <a href="#/leads" data-page="leads"><svg class="i" viewBox="0 0 24 24"><use href="#i-leads"/></svg><span>My leads</span><em class="nb" id="nav-count"></em></a>
+  <a href="#/today" data-page="today"><svg class="i" viewBox="0 0 24 24"><use href="#i-check"/></svg><span>Outreach</span></a>
   <a href="#/maps" data-page="maps"><svg class="i" viewBox="0 0 24 24"><use href="#i-pin"/></svg><span>Maps</span></a>
   <a href="#/insta" data-page="insta"><svg class="i" viewBox="0 0 24 24"><use href="#i-ig"/></svg><span>Instagram</span></a>
   <a href="#/bulk" data-page="bulk"><svg class="i" viewBox="0 0 24 24"><use href="#i-file"/></svg><span>Bulk upload</span></a>
@@ -137,6 +138,29 @@
     <div class="list" id="leads-list"></div>
     <div id="leads-more" class="more"></div>
    </div>
+  </section>
+
+  <!-- ================= OUTREACH TODAY ================= -->
+  <section class="page" data-page="today" id="p-today">
+   <div class="ph1"><h1>Outreach today</h1><p>Roz ka Instagram routine: aaj follow karo, kal DM, 3 din baad ek follow-up. Har kaam ke baad uska button dabao, list apne aap aage badhegi.</p></div>
+   <div class="stats" id="ot-stats"></div>
+   <div class="ot-bar">
+    <label class="fld ot-tag"><span>Tag</span><input id="ot-tag" value="home-baker" autocomplete="off" autocapitalize="none" placeholder="sab leads"></label>
+    <button type="button" class="btn" id="ot-reload"><svg class="i" viewBox="0 0 24 24"><use href="#i-ref"/></svg><span>Refresh</span></button>
+   </div>
+   <p id="ot-msg" class="msg"></p>
+   <div class="card flush ot-sec" id="ot-dm"></div>
+   <div class="card flush ot-sec" id="ot-followup"></div>
+   <div class="card flush ot-sec" id="ot-warmup"></div>
+   <div class="card flush ot-sec" id="ot-replied"></div>
+   <div class="card flush ot-sec" id="ot-stop"></div>
+   <details class="card ot-tpl">
+    <summary>DM ke messages badlo</summary>
+    <p class="hint"><b>[naam]</b> apne aap lead ke naam se badal jaata hai. <b>[post]</b> jaisi baaki jagah copy karne ke baad khud bharni hain.</p>
+    <label class="fld"><span>Pehla DM</span><textarea id="ot-t1" rows="6"></textarea></label>
+    <label class="fld"><span>Follow-up</span><textarea id="ot-t2" rows="6"></textarea></label>
+    <button type="button" class="btn p" id="ot-tsave"><svg class="i" viewBox="0 0 24 24"><use href="#i-check"/></svg><span>Save messages</span></button>
+   </details>
   </section>
 
   <!-- ================= GOOGLE MAPS ================= -->
@@ -357,5 +381,5 @@
 <!-- confirm dialog -->
 <div class="modal" id="confirm" hidden role="alertdialog" aria-modal="true" aria-labelledby="cf-t"><div class="mbox"><b id="cf-t"></b><p id="cf-p"></p><div class="row gap end"><button type="button" class="btn" id="cf-no">Cancel</button><button type="button" class="btn danger" id="cf-yes">Delete</button></div></div></div>
 <div id="toasts" role="status" aria-live="polite"></div>
-<script src="app.js?v=2026.12.19-1"></script>
+<script src="app.js?v=2026.12.19-2"></script>
 </body></html>

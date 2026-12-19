@@ -54,7 +54,7 @@ class BaseTest(unittest.TestCase):
                                       "OUTREACH_PROVIDER", "OUTREACH_API_KEY", "OUTREACH_CAMPAIGN",
                                       "GOOGLE_SERVICE_ACCOUNT_JSON", "PROVIDER_ORDER", "PATTERN_FIRST",
                                       "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "ALLOWED_EMAILS",
-                                      "RESEND_API_KEY", "RESEND_FROM", "NOTIFY_EMAIL", "LEADOCEAN_REVERIFY", "PLACES_LIMIT"]:
+                                      "RESEND_API_KEY", "RESEND_FROM", "NOTIFY_EMAIL", "LEADOCEAN_REVERIFY", "PLACES_LIMIT", "OUTREACH_DAILY"]:
             os.environ.pop(env, None)
         os.environ["PATTERN_GUESS"] = "0"
         for p in ("HUNTER", "PROSPEO", "APOLLO", "LEADOCEAN"):
@@ -1120,6 +1120,90 @@ class InstagramTest(BaseTest):
         self.assertEqual(self.client.post("/api/ig/lookup", json={"text": ""}).status_code, 400)
         many = " ".join(f"baker{i}" for i in range(31))
         self.assertEqual(self.client.post("/api/ig/lookup", json={"text": many}).status_code, 400)
+
+
+class OutreachTest(BaseTest):
+    def save(self, handles, tag="home-baker"):
+        profiles = [{"handle": h, "name": h.title()} for h in handles]
+        self.client.post("/api/ig/save", json={"profiles": profiles, "tag": tag})
+
+    def lead(self, h):
+        return {"first_name": h.title(), "last_name": "", "domain": f"instagram:{h}"}
+
+    def shift(self, h, col, days):
+        import app as webapp
+        conn = webapp.db()
+        ts = (webapp.datetime.now() - webapp.timedelta(days=days)).isoformat(timespec="seconds")
+        conn.execute(f"UPDATE outreach_steps SET {col}=? WHERE domain=?", (ts, f"instagram:{h}"))
+        conn.commit(); conn.close()
+
+    def today(self, tag="home-baker"):
+        return self.client.get(f"/api/outreach/today?tag={tag}").json
+
+    def test_flow(self):
+        os.environ["OUTREACH_DAILY"] = "2"
+        self.save(["baker_a", "baker_b", "baker_c"])
+        self.save(["dentist_x"], tag="dental")
+        t = self.today()
+        self.assertEqual([x["handle"] for x in t["warmup"]], ["baker_a", "baker_b"])  # daily cap 2, tag filter
+        self.assertEqual(t["stats"]["pool"], 3)
+        self.assertEqual(t["warmup"][0]["dm_url"], "https://ig.me/m/baker_a")
+        self.assertIn("[naam]", t["templates"]["dm1"])
+
+        self.client.post("/api/outreach/mark", json={"lead": self.lead("baker_a"), "step": "followed"})
+        t = self.today()
+        self.assertEqual([x["handle"] for x in t["warmup"]], ["baker_b"])  # cap counts today's follows
+        self.assertEqual((t["dm"], t["stats"]["waiting_tomorrow"]), ([], 1))  # DM only the next day
+
+        self.shift("baker_a", "followed_at", 1)
+        self.assertEqual([x["handle"] for x in self.today()["dm"]], ["baker_a"])
+        r = self.client.post("/api/outreach/mark", json={"lead": self.lead("baker_a"), "step": "dm"}).json
+        self.assertEqual(r["stage"], "contacted")
+        self.assertEqual(self.today()["followup"], [])
+        self.shift("baker_a", "dm_at", 3)
+        self.assertEqual([x["handle"] for x in self.today()["followup"]], ["baker_a"])
+        self.client.post("/api/outreach/mark", json={"lead": self.lead("baker_a"), "step": "followup"})
+        self.shift("baker_a", "followup_at", 4)
+        self.assertEqual([x["handle"] for x in self.today()["stop"]], ["baker_a"])
+        r = self.client.post("/api/outreach/mark", json={"lead": self.lead("baker_a"), "step": "stop"}).json
+        self.assertEqual(r["stage"], "closed")
+        t = self.today()
+        self.assertFalse(any(x["handle"] == "baker_a" for k in ("warmup", "dm", "followup", "stop", "replied") for x in t[k]))
+        hist = next(x for x in self.client.get("/api/history?channel=instagram").json if x["domain"] == "instagram:baker_a")
+        self.assertEqual(hist["pipeline"], "closed")
+        self.assertIn("Outreach stopped", hist["notes"])
+
+    def test_reply_interested_and_undo(self):
+        self.save(["baker_b"])
+        L = self.lead("baker_b")
+        self.client.post("/api/outreach/mark", json={"lead": L, "step": "followed"})
+        self.shift("baker_b", "followed_at", 1)
+        self.client.post("/api/outreach/mark", json={"lead": L, "step": "dm"})
+        self.client.post("/api/outreach/mark", json={"lead": L, "step": "dm", "undo": True})
+        self.assertEqual([x["handle"] for x in self.today()["dm"]], ["baker_b"])  # undo puts it back
+        self.client.post("/api/outreach/mark", json={"lead": L, "step": "replied"})
+        t = self.today()
+        self.assertEqual([x["handle"] for x in t["replied"]], ["baker_b"])
+        self.assertEqual(t["stats"]["replied_today"], 1)
+        self.assertEqual(self.client.post("/api/outreach/mark", json={"lead": L, "step": "interested"}).json["stage"], "interested")
+        self.assertEqual(self.today()["replied"], [])
+
+    def test_templates_and_errors(self):
+        r = self.client.post("/api/outreach/templates", json={"dm1": "Hi [naam], test"}).json
+        self.assertEqual(r["templates"]["dm1"], "Hi [naam], test")
+        self.assertEqual(self.today("")["templates"]["dm1"], "Hi [naam], test")
+        self.client.post("/api/outreach/templates", json={"dm1": ""})
+        self.assertIn("Zealcoder", self.today("")["templates"]["dm1"])
+        self.assertEqual(self.client.post("/api/outreach/mark", json={"lead": self.lead("nobody"), "step": "dm"}).status_code, 404)
+        self.assertEqual(self.client.post("/api/outreach/mark", json={"lead": self.lead("x"), "step": "hack"}).status_code, 400)
+
+    def test_delete_clears_steps(self):
+        self.save(["baker_d"])
+        L = self.lead("baker_d")
+        self.client.post("/api/outreach/mark", json={"lead": L, "step": "followed"})
+        self.client.post("/api/leads/delete", json={"leads": [L]})
+        self.save(["baker_d"])
+        self.assertEqual([x["handle"] for x in self.today()["warmup"]], ["baker_d"])
 
 
 class DockerfileTest(unittest.TestCase):
